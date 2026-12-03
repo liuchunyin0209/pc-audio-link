@@ -90,6 +90,8 @@ app.whenReady().then(async () => {
     await WAIT(600)
 
     log('点击「开始共享系统声音」')
+    // 统一用最高音质跑测试（320 kbps）
+    await desktopWin.webContents.executeJavaScript(`(() => { const q = document.querySelector('#quality'); q.value = '320'; q.dispatchEvent(new Event('change')); return q.value })()`)
     if (FORCE_RELAY) {
       await desktopWin.webContents.executeJavaScript('window.__forceRelay = true')
       log('已开启强制中继模式（--relay / E2E_FORCE_RELAY=1）')
@@ -172,6 +174,12 @@ app.whenReady().then(async () => {
     } else {
       if (!phoneState || phoneState.packets < 10) return fail('手机端未收到足够的音频包')
       if (!desktopState || desktopState.packetsSent < 10) return fail('电脑端未发送音频包')
+      // 验证高音质设置真正写进了 SDP
+      const sdpOk = await desktopWin.webContents.executeJavaScript(`(() => {
+        const s = window.__pcdesktop
+        return !!(s.pc && s.pc.localDescription && s.pc.localDescription.sdp.includes('maxaveragebitrate=320000'))
+      })()`)
+      if (!sdpOk) return fail('SDP 未使用 320 kbps 音质参数')
     }
 
     // 在电脑端播放一段测试音，验证“真实声音”能被采集并通过环路到达手机

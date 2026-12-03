@@ -13,6 +13,7 @@ const el = {
   liveCard: $('#liveCard'),
   serverUrl: $('#serverUrl'),
   publicUrl: $('#publicUrl'),
+  quality: $('#quality'),
   btnStart: $('#btnStart'),
   setupHint: $('#setupHint'),
   roomCode: $('#roomCode'),
@@ -49,6 +50,7 @@ const state = {
   prevBytesSent: 0,
   prevTs: 0,
   candidates: [],
+  qualityKbps: 320,
   // 上一次手机在线时使用的传输模式，用于网络切换后快速恢复
   lastMode: '',
   // 隧道中继（P2P 打洞失败时的兜底链路）
@@ -99,7 +101,17 @@ async function captureSystemAudio () {
   // 主进程已注册 setDisplayMediaRequestHandler，自动选定主屏并开启环回音频；
   // 拿到的视频轨道只用于满足接口要求，立即关闭。
   try {
-    const s = await withTimeout(navigator.mediaDevices.getDisplayMedia({ audio: true, video: true }), 8000, 'getDisplayMedia')
+    const s = await withTimeout(navigator.mediaDevices.getDisplayMedia({
+      audio: {
+        // 关掉音频后处理，否则降噪/AGC 会压动态、伤音乐听感
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false,
+        channelCount: 2,
+        sampleRate: 48000
+      },
+      video: true
+    }), 8000, 'getDisplayMedia')
     s.getVideoTracks().forEach((t) => t.stop())
     if (!s.getAudioTracks().length) throw new Error('未获得环回音频轨道')
     return s
@@ -185,7 +197,10 @@ async function start () {
     } catch { /* ignore */ }
 
     state.stream = await captureSystemAudio()
-    console.log('[capture] audio tracks:', state.stream.getAudioTracks().map((t) => `${t.label || 'unknown'} (${t.readyState})`).join(', ') || 'none')
+    const track = state.stream.getAudioTracks()[0]
+    const st = (track && track.getSettings) ? track.getSettings() : {}
+    console.log('[capture] audio tracks:', state.stream.getAudioTracks().map((t) => `${t.label || 'unknown'} (${t.readyState})`).join(', ') || 'none',
+      '| settings:', JSON.stringify({ sampleRate: st.sampleRate, channelCount: st.channelCount, echoCancellation: st.echoCancellation, noiseSuppression: st.noiseSuppression, autoGainControl: st.autoGainControl }))
   } catch (err) {
     console.error(err)
     const needGesture = /gesture|permission|NotAllowed|denied/i.test(err.message || '')
@@ -402,11 +417,11 @@ async function handleSignal (data) {
 }
 
 // ---------- WebRTC 推流 ----------
-function tuneOpusSdp (sdp) {
+function tuneOpusSdp (sdp, bitrateBps) {
   const m = /a=rtpmap:(\d+) opus\/48000/i.exec(sdp)
   if (!m) return sdp
   const pt = m[1]
-  const params = 'stereo=1;sprop-stereo=1;maxaveragebitrate=160000;useinbandfec=1;usedtx=0;minptime=10'
+  const params = `stereo=1;sprop-stereo=1;maxaveragebitrate=${bitrateBps};useinbandfec=1;usedtx=0;minptime=10`
   const line = `a=fmtp:${pt} `
   if (sdp.includes(line)) {
     return sdp.replace(new RegExp(`a=fmtp:${pt} [^\\r\\n]*`), line + params)
@@ -524,8 +539,23 @@ async function startOffer (restartIce = false) {
   try {
     if (isRestart) pc.restartIce()
     const offer = await pc.createOffer({ offerToReceiveAudio: false, offerToReceiveVideo: false })
-    const tuned = { type: offer.type, sdp: tuneOpusSdp(offer.sdp) }
+    const kbps = state.qualityKbps
+    const tuned = { type: offer.type, sdp: tuneOpusSdp(offer.sdp, kbps * 1000) }
     await pc.setLocalDescription(tuned)
+
+    // 双保险：同时限制/抬升发送器的最大码率（SDP 参数可能被 BWE 压低）
+    for (const sender of pc.getSenders()) {
+      if (!sender.track || sender.track.kind !== 'audio') continue
+      try {
+        const params = sender.getParameters()
+        params.encodings = params.encodings && params.encodings.length ? params.encodings : [{}]
+        params.encodings[0].maxBitrate = kbps * 1000
+        await sender.setParameters(params)
+      } catch (err) {
+        console.warn('[webrtc] setParameters 失败:', err.message)
+      }
+    }
+
     send({ t: 'signal', data: { kind: 'offer', payload: pc.localDescription } })
     startStats()
 
@@ -589,7 +619,7 @@ async function startRelay () {
         el.liveHint.textContent = '中继编码失败：' + err.message
       }
     })
-    encoder.configure({ codec: 'opus', sampleRate: 48000, numberOfChannels: 2, bitrate: 128000 })
+    encoder.configure({ codec: 'opus', sampleRate: 48000, numberOfChannels: 2, bitrate: state.qualityKbps * 1000 })
 
     state.relay = { active: true, encoder, ctx, reader: null, bytes: 0, prevBytes: 0, prevTs: 0 }
     send({ t: 'relay', action: 'start', format: { codec: 'opus', sampleRate: 48000, channels: 2 } })
@@ -768,7 +798,15 @@ function init () {
   try {
     el.serverUrl.value = localStorage.getItem('pclink.serverUrl') || 'http://127.0.0.1:7801'
     el.publicUrl.value = localStorage.getItem('pclink.publicUrl') || ''
+    const q = Number(localStorage.getItem('pclink.quality') || '320')
+    state.qualityKbps = [160, 256, 320].includes(q) ? q : 320
+    el.quality.value = String(state.qualityKbps)
   } catch { /* ignore */ }
+
+  el.quality.addEventListener('change', () => {
+    state.qualityKbps = Number(el.quality.value) || 320
+    try { localStorage.setItem('pclink.quality', String(state.qualityKbps)) } catch { /* ignore */ }
+  })
 
   window.pclink.appInfo().then((info) => {
     el.version.textContent = `v${info.version} · Electron ${info.electron}`

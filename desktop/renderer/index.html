@@ -30,6 +30,14 @@
         <span>手机访问地址（隧道域名，可选）</span>
         <input id="publicUrl" type="text" spellcheck="false" placeholder="https://xxxx.trycloudflare.com">
       </label>
+      <label class="field">
+        <span>音质（Opus 码率）</span>
+        <select id="quality">
+          <option value="160">标准 · 160 kbps</option>
+          <option value="256">高 · 256 kbps</option>
+          <option value="320" selected>极高 · 320 kbps（听歌推荐）</option>
+        </select>
+      </label>
       <p class="hint">
         同局域网可直接用局域网地址；跨网络时先运行
         <code>cloudflared tunnel --url http://localhost:7801</code>，
