@@ -1,0 +1,820 @@
+'use strict'
+
+/* PC Audio Link - 桌面端渲染进程
+ * 负责：采集系统声音（WASAPI 环回）→ 创建配对房间 → WebRTC 推流到手机
+ */
+
+const $ = (sel) => document.querySelector(sel)
+
+const el = {
+  net: $('#netState'),
+  setupCard: $('#setupCard'),
+  shareCard: $('#shareCard'),
+  liveCard: $('#liveCard'),
+  serverUrl: $('#serverUrl'),
+  publicUrl: $('#publicUrl'),
+  btnStart: $('#btnStart'),
+  setupHint: $('#setupHint'),
+  roomCode: $('#roomCode'),
+  qrImg: $('#qrImg'),
+  qrHint: $('#qrHint'),
+  joinUrl: $('#joinUrl'),
+  btnCopy: $('#btnCopy'),
+  connBadge: $('#connBadge'),
+  liveHint: $('#liveHint'),
+  iceHint: $('#iceHint'),
+  meterFill: $('#meterFill'),
+  stBitrate: $('#stBitrate'),
+  stRtt: $('#stRtt'),
+  stLoss: $('#stLoss'),
+  stRoute: $('#stRoute'),
+  btnStop: $('#btnStop'),
+  version: $('#version')
+}
+
+const state = {
+  base: '',
+  ws: null,
+  pc: null,
+  stream: null,
+  room: null,
+  joinUrl: '',
+  wanted: false,
+  retryTimer: null,
+  p2pTimer: null,
+  statsTimer: null,
+  meterRaf: 0,
+  audioCtx: null,
+  analyser: null,
+  prevBytesSent: 0,
+  prevTs: 0,
+  candidates: [],
+  // 上一次手机在线时使用的传输模式，用于网络切换后快速恢复
+  lastMode: '',
+  // 隧道中继（P2P 打洞失败时的兜底链路）
+  relay: { active: false, encoder: null, ctx: null, reader: null, bytes: 0, prevBytes: 0, prevTs: 0 }
+}
+
+// ---------- 工具 ----------
+function setNet (text, cls) {
+  el.net.textContent = text
+  el.net.className = 'net' + (cls ? ' ' + cls : '')
+}
+
+function setBadge (text, cls) {
+  el.connBadge.textContent = text
+  el.connBadge.className = 'badge' + (cls ? ' ' + cls : '')
+}
+
+function normalizeBase (raw) {
+  let v = String(raw || '').trim()
+  if (!v) v = 'http://127.0.0.1:7801'
+  if (!/^https?:\/\//i.test(v)) v = 'http://' + v
+  return v.replace(/\/+$/, '')
+}
+
+async function fetchJson (url, options) {
+  const res = await fetch(url, options)
+  if (!res.ok) throw new Error(`HTTP ${res.status}`)
+  return res.json()
+}
+
+function showOnly (card) {
+  for (const c of [el.setupCard, el.shareCard, el.liveCard]) c.classList.toggle('hidden', c !== card)
+}
+
+// ---------- 系统声音采集 ----------
+function withTimeout (promise, ms, label) {
+  let timer
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(label + ' 超时')), ms)
+  })
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer))
+}
+
+async function captureSystemAudio () {
+  const errors = []
+
+  // 方式一（首选）：getDisplayMedia + loopback
+  // 主进程已注册 setDisplayMediaRequestHandler，自动选定主屏并开启环回音频；
+  // 拿到的视频轨道只用于满足接口要求，立即关闭。
+  try {
+    const s = await withTimeout(navigator.mediaDevices.getDisplayMedia({ audio: true, video: true }), 8000, 'getDisplayMedia')
+    s.getVideoTracks().forEach((t) => t.stop())
+    if (!s.getAudioTracks().length) throw new Error('未获得环回音频轨道')
+    return s
+  } catch (err) {
+    errors.push('getDisplayMedia: ' + err.message)
+  }
+
+  // 方式二（兜底）：Chromium 桌面采集音频通道（Windows 下为 WASAPI 环回，纯音频）
+  try {
+    return await withTimeout(navigator.mediaDevices.getUserMedia({
+      audio: {
+        mandatory: {
+          chromeMediaSource: 'desktop',
+          chromeMediaSourceId: 'screen:0:0'
+        }
+      },
+      video: false
+    }), 5000, 'getUserMedia(desktop)')
+  } catch (err) {
+    errors.push('getUserMedia(desktop): ' + err.message)
+  }
+
+  try {
+    return await withTimeout(navigator.mediaDevices.getUserMedia({
+      audio: { mandatory: { chromeMediaSource: 'desktop' } },
+      video: false
+    }), 5000, 'getUserMedia(loopback)')
+  } catch (err) {
+    errors.push('getUserMedia(loopback): ' + err.message)
+  }
+
+  throw new Error(errors.join('；'))
+}
+
+// ---------- 电平表 ----------
+function startMeter (stream) {
+  try {
+    state.audioCtx = state.audioCtx || new AudioContext()
+    if (state.audioCtx.state === 'suspended') state.audioCtx.resume()
+    const source = state.audioCtx.createMediaStreamSource(stream)
+    const analyser = state.audioCtx.createAnalyser()
+    analyser.fftSize = 512
+    analyser.smoothingTimeConstant = 0.6
+    source.connect(analyser)
+    state.analyser = analyser
+
+    const buf = new Float32Array(analyser.fftSize)
+    const tick = () => {
+      if (!state.analyser) return
+      analyser.getFloatTimeDomainData(buf)
+      let sum = 0
+      for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i]
+      const rms = Math.sqrt(sum / buf.length)
+      const level = Math.min(1, Math.max(0, Math.pow(rms * 4, 0.7)))
+      el.meterFill.style.width = (level * 100).toFixed(0) + '%'
+      state.meterRaf = requestAnimationFrame(tick)
+    }
+    cancelAnimationFrame(state.meterRaf)
+    tick()
+  } catch (err) {
+    console.warn('电平表启动失败：', err)
+  }
+}
+
+function stopMeter () {
+  cancelAnimationFrame(state.meterRaf)
+  state.meterRaf = 0
+  state.analyser = null
+  el.meterFill.style.width = '0%'
+}
+
+// ---------- 启动 ----------
+async function start () {
+  el.btnStart.disabled = true
+  el.setupHint.textContent = '正在采集系统声音…'
+  state.base = normalizeBase(el.serverUrl.value)
+  el.serverUrl.value = state.base
+
+  try {
+    try {
+      localStorage.setItem('pclink.serverUrl', state.base)
+      localStorage.setItem('pclink.publicUrl', el.publicUrl.value.trim())
+    } catch { /* ignore */ }
+
+    state.stream = await captureSystemAudio()
+    console.log('[capture] audio tracks:', state.stream.getAudioTracks().map((t) => `${t.label || 'unknown'} (${t.readyState})`).join(', ') || 'none')
+  } catch (err) {
+    console.error(err)
+    const needGesture = /gesture|permission|NotAllowed|denied/i.test(err.message || '')
+    el.setupHint.textContent = needGesture
+      ? '浏览器要求手动确认，请点击「开始共享系统声音」按钮'
+      : '系统声音采集失败：' + err.message
+    el.btnStart.disabled = false
+    return
+  }
+
+  try {
+    const config = await fetchJson(`${state.base}/api/config`)
+    const room = await fetchJson(`${state.base}/api/rooms`, { method: 'POST' })
+    state.room = room
+
+    const override = el.publicUrl.value.trim().replace(/\/+$/, '')
+    let base = override || config.publicBaseUrl || ''
+    let hint = ''
+    if (!base) {
+      const lan = (config.lanUrls || [])[0]
+      if (lan) {
+        base = lan
+        hint = '当前使用局域网地址，仅限同一 Wi-Fi。跨网络请填写隧道域名。'
+      }
+    }
+    state.joinUrl = base ? `${base}/?c=${room.code}` : ''
+
+    renderShareCard(room.code, state.joinUrl, hint || (base ? '' : '未设置隧道域名，请手动把配对码告诉手机端。'))
+
+    state.wanted = true
+    openWs()
+    showOnly(el.shareCard)
+    el.liveCard.classList.remove('hidden')
+    setBadge('等待手机', 'wait')
+    el.liveHint.textContent = '正在采集系统声音，手机连接后开始推流。'
+    startMeter(state.stream)
+    setNet('服务在线', 'online')
+    el.setupHint.textContent = ''
+
+    // 监听系统声音电平和测试采集是否正常
+    setTimeout(() => {
+      if (state.stream && state.stream.getAudioTracks().length === 0) {
+        el.liveHint.textContent = '警告：未采集到音频轨道，请检查系统输出设备。'
+      }
+    }, 800)
+  } catch (err) {
+    console.error(err)
+    stopCapture()
+    el.setupHint.textContent = `无法连接信令服务（${state.base}）：${err.message}。请先运行 npm run server。`
+    setNet('服务不可用', 'error')
+    showOnly(el.setupCard)
+  } finally {
+    el.btnStart.disabled = false
+  }
+}
+
+function renderShareCard (code, joinUrl, hint) {
+  el.roomCode.textContent = code
+  el.joinUrl.textContent = joinUrl || ''
+
+  if (hint) el.qrHint.textContent = hint
+
+  if (joinUrl) {
+    window.pclink.makeQr(joinUrl).then((dataUrl) => {
+      el.qrImg.src = dataUrl
+      el.qrImg.classList.remove('hidden')
+      el.qrHint.classList.add('hidden')
+    }).catch(() => {
+      el.qrHint.textContent = '二维码生成失败，请直接输入配对码。'
+      el.qrHint.classList.remove('hidden')
+    })
+  } else {
+    el.qrImg.classList.add('hidden')
+    el.qrHint.textContent = hint || '填入隧道域名后可生成二维码'
+    el.qrHint.classList.remove('hidden')
+  }
+}
+
+// ---------- 信令 ----------
+function wsUrl () {
+  return state.base.replace(/^http/i, 'ws') + '/ws'
+}
+
+function send (obj) {
+  if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+    state.ws.send(JSON.stringify(obj))
+    return true
+  }
+  return false
+}
+
+function sendBinary (buf) {
+  if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+    try { state.ws.send(buf); return true } catch { return false }
+  }
+  return false
+}
+
+function clearP2pTimer () {
+  if (state.p2pTimer) {
+    clearTimeout(state.p2pTimer)
+    state.p2pTimer = null
+  }
+}
+
+function openWs () {
+  closeWs()
+  if (!state.wanted || !state.room) return
+
+  let ws
+  try {
+    ws = new WebSocket(wsUrl())
+  } catch (err) {
+    el.liveHint.textContent = '信令连接失败：' + err.message
+    return
+  }
+  state.ws = ws
+  setNet('连接中…', 'busy')
+
+  ws.onopen = () => {
+    setNet('服务在线', 'online')
+    send({ t: 'hello', role: 'desktop', code: state.room.code, token: state.room.token })
+  }
+
+  ws.onmessage = (ev) => {
+    let msg
+    try { msg = JSON.parse(ev.data) } catch { return }
+    handleMessage(msg)
+  }
+
+  ws.onclose = () => {
+    if (state.ws === ws) state.ws = null
+    if (!state.wanted) return
+    setNet('信令已断', 'error')
+    // 信令断了，中继音频也无法送达，先停掉，重连后会重新协商
+    stopRelay()
+    if (state.retryTimer) return
+    state.retryTimer = setTimeout(() => {
+      state.retryTimer = null
+      if (state.wanted) openWs()
+    }, 2000)
+  }
+
+  ws.onerror = () => setNet('连接异常', 'error')
+}
+
+function closeWs () {
+  if (state.ws) {
+    const ws = state.ws
+    state.ws = null
+    try { ws.close() } catch { /* ignore */ }
+  }
+}
+
+function handleMessage (msg) {
+  switch (msg.t) {
+    case 'hello-ok':
+      if (msg.peers && msg.peers.phone) {
+        // 手机端已在房间（例如电脑端重连），主动发起推流
+        startOffer()
+      }
+      break
+
+    case 'peer-joined':
+      if (msg.role === 'phone') {
+        setBadge('手机已加入', 'wait')
+        el.liveHint.textContent = '正在建立 WebRTC 音频通道…'
+        startOffer()
+      }
+      break
+
+    case 'peer-left':
+      // 记住本次使用的模式：上次走中继时，重连后缩短 P2P 尝试窗口
+      state.lastMode = state.relay.active
+        ? 'relay'
+        : (state.pc && state.pc.connectionState === 'connected' ? 'p2p' : state.lastMode)
+      setBadge('等待手机', 'wait')
+      el.liveHint.textContent = '手机已断开，等待重新连接…'
+      teardownPeer()
+      stopRelay()
+      break
+
+    case 'signal':
+      handleSignal(msg.data)
+      break
+
+    case 'error':
+      el.liveHint.textContent = msg.message || '发生错误'
+      if (msg.code === 'room_not_found' || msg.code === 'room_expired' || msg.code === 'replaced') {
+        stopAll()
+      }
+      break
+  }
+}
+
+async function handleSignal (data) {
+  if (!data || !data.kind) return
+
+  if (data.kind === 'answer') {
+    if (state.pc && !state.pc.currentRemoteDescription) {
+      try { await state.pc.setRemoteDescription(data.payload) } catch (err) {
+        console.warn('setRemoteDescription 失败', err)
+      }
+    }
+    return
+  }
+
+  if (data.kind === 'candidate' && data.payload) {
+    const pc = state.pc
+    if (pc && pc.remoteDescription) {
+      try { await pc.addIceCandidate(data.payload) } catch { /* ignore */ }
+    }
+  }
+}
+
+// ---------- WebRTC 推流 ----------
+function tuneOpusSdp (sdp) {
+  const m = /a=rtpmap:(\d+) opus\/48000/i.exec(sdp)
+  if (!m) return sdp
+  const pt = m[1]
+  const params = 'stereo=1;sprop-stereo=1;maxaveragebitrate=160000;useinbandfec=1;usedtx=0;minptime=10'
+  const line = `a=fmtp:${pt} `
+  if (sdp.includes(line)) {
+    return sdp.replace(new RegExp(`a=fmtp:${pt} [^\\r\\n]*`), line + params)
+  }
+  return sdp.replace(new RegExp(`a=rtpmap:${pt} [^\\r\\n]*\\r\\n`), (mm) => mm + line + params + '\r\n')
+}
+
+async function loadIceServers () {
+  try {
+    const data = await fetchJson(`${state.base}/api/ice`)
+    return data.iceServers || []
+  } catch {
+    return [{ urls: ['stun:stun.l.google.com:19302'] }]
+  }
+}
+
+function teardownPeer () {
+  clearP2pTimer()
+  if (state.statsTimer) {
+    clearInterval(state.statsTimer)
+    state.statsTimer = null
+  }
+  if (state.pc) {
+    try { state.pc.close() } catch { /* ignore */ }
+    state.pc = null
+  }
+  state.prevBytesSent = 0
+  state.prevTs = 0
+}
+
+function summarizeCandidates (list) {
+  if (!list.length) return '尚未收集到候选'
+  const byType = { host: 0, srflx: 0, prflx: 0, relay: 0 }
+  let v6 = 0
+  let protocols = new Set()
+  for (const c of list) {
+    byType[c.type] = (byType[c.type] || 0) + 1
+    if (c.family === 'v6') v6 += 1
+    if (c.protocol) protocols.add(c.protocol)
+  }
+  const parts = []
+  if (byType.host) parts.push(`host ${byType.host}`)
+  if (byType.srflx) parts.push(`srflx ${byType.srflx}`)
+  if (byType.relay) parts.push(`relay ${byType.relay}`)
+  return `候选: ${parts.join(' / ') || '无'}；IPv6: ${v6 ? v6 + ' 个' : '无'}；协议: ${[...protocols].join(',') || '—'}`
+}
+
+function updateIceHint (extra = '') {
+  const base = summarizeCandidates(state.candidates)
+  el.iceHint.textContent = extra ? `${base}；${extra}` : base
+}
+
+async function startOffer (restartIce = false) {
+  if (!state.stream) return
+
+  // 调试开关：E2E 测试时强制走隧道中继
+  if (window.__forceRelay) return startRelay()
+
+  // 中继已建立时不再重复建 P2P
+  if (state.relay.active) return
+
+  if (state.pc && !restartIce) {
+    // 已有连接在协商中，避免重复 offer
+    if (state.pc.connectionState === 'connecting' || state.pc.connectionState === 'connected') return
+    teardownPeer()
+  }
+
+  const iceServers = await loadIceServers()
+  state.candidates = []
+  updateIceHint('正在打洞')
+  const pc = new RTCPeerConnection({
+    iceServers,
+    bundlePolicy: 'max-bundle',
+    rtcpMuxPolicy: 'require',
+    iceTransportPolicy: 'all'
+  })
+
+  const isRestart = !!state.pc && restartIce
+  state.pc = pc
+
+  for (const track of state.stream.getAudioTracks()) {
+    pc.addTrack(track, state.stream)
+  }
+
+  pc.onicecandidate = (ev) => {
+    if (!ev.candidate) return
+    const c = ev.candidate
+    state.candidates.push({
+      type: c.type,
+      protocol: c.protocol,
+      family: String(c.address || '').includes(':') ? 'v6' : 'v4'
+    })
+    updateIceHint('正在打洞')
+    send({ t: 'signal', data: { kind: 'candidate', payload: c } })
+  }
+
+  pc.oniceconnectionstatechange = () => {
+    if (pc !== state.pc) return
+    const s = pc.iceConnectionState
+    if (s === 'completed' || s === 'connected') {
+      clearP2pTimer()
+      setBadge('传输中', 'live')
+      el.liveHint.textContent = '手机正在播放电脑声音（P2P 直连）。'
+      updateIceHint('P2P 已连通')
+    } else if (s === 'disconnected') {
+      setBadge('连接抖动', 'wait')
+    } else if (s === 'failed') {
+      // 对称 NAT / 运营商网络下打洞失败，直接切隧道中继
+      clearP2pTimer()
+      console.warn('[webrtc] ICE failed，切换隧道中继')
+      startRelay()
+    }
+  }
+
+  try {
+    if (isRestart) pc.restartIce()
+    const offer = await pc.createOffer({ offerToReceiveAudio: false, offerToReceiveVideo: false })
+    const tuned = { type: offer.type, sdp: tuneOpusSdp(offer.sdp) }
+    await pc.setLocalDescription(tuned)
+    send({ t: 'signal', data: { kind: 'offer', payload: pc.localDescription } })
+    startStats()
+
+    // 打洞宽限期：超时仍未连通则改用隧道中继
+    // 如果上一轮就是中继（手机在蜂窝网），缩短尝试窗口，网络切换后恢复更快
+    const grace = state.lastMode === 'relay' ? 2500 : 6000
+    clearP2pTimer()
+    state.p2pTimer = setTimeout(() => {
+      if (!state.pc || state.pc.connectionState !== 'connected') {
+        console.warn('[webrtc] P2P 超时未连通，切换隧道中继')
+        startRelay()
+      }
+    }, grace)
+  } catch (err) {
+    console.error('创建 offer 失败', err)
+    el.liveHint.textContent = '推流协商失败：' + err.message
+  }
+}
+
+// ---------- 隧道中继（P2P 打不通时走信令隧道传音频） ----------
+async function startRelay () {
+  if (state.relay.active || !state.stream) return
+  if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return
+
+  const track = state.stream.getAudioTracks()[0]
+  if (!track) {
+    el.liveHint.textContent = '没有采集到音频轨道，无法中继'
+    return
+  }
+  if (typeof window.AudioEncoder !== 'function') {
+    el.liveHint.textContent = '当前环境不支持 WebCodecs，无法使用中继模式'
+    return
+  }
+
+  clearP2pTimer()
+  teardownPeer()
+  setBadge('切换中继', 'wait')
+  el.liveHint.textContent = 'P2P 未打通（常见于手机 4G/5G），正在改用隧道中继…'
+  updateIceHint('打洞失败（多为对称 NAT / 禁 UDP）')
+
+  try {
+    // 统一重采样为 48kHz 立体声，交给 Opus 编码器
+    const ctx = new AudioContext({ sampleRate: 48000 })
+    await ctx.resume()
+    const source = ctx.createMediaStreamSource(state.stream)
+    const dest = ctx.createMediaStreamDestination()
+    dest.channelCount = 2
+    source.connect(dest)
+
+    const encoder = new AudioEncoder({
+      output: (chunk) => {
+        const r = state.relay
+        if (!r.active) return
+        const buf = new ArrayBuffer(chunk.byteLength)
+        chunk.copyTo(buf)
+        r.bytes += buf.byteLength
+        sendBinary(buf)
+      },
+      error: (err) => {
+        console.error('[relay] 编码错误', err)
+        el.liveHint.textContent = '中继编码失败：' + err.message
+      }
+    })
+    encoder.configure({ codec: 'opus', sampleRate: 48000, numberOfChannels: 2, bitrate: 128000 })
+
+    state.relay = { active: true, encoder, ctx, reader: null, bytes: 0, prevBytes: 0, prevTs: 0 }
+    send({ t: 'relay', action: 'start', format: { codec: 'opus', sampleRate: 48000, channels: 2 } })
+
+    const proc = new MediaStreamTrackProcessor({ track: dest.stream.getAudioTracks()[0] })
+    const reader = proc.readable.getReader()
+    state.relay.reader = reader
+    ;(async () => {
+      while (state.relay.active) {
+        let chunk
+        try {
+          chunk = await reader.read()
+        } catch {
+          break
+        }
+        if (chunk.done) break
+        try {
+          if (encoder.state === 'configured') encoder.encode(chunk.value)
+        } catch { /* 编码器忙时跳过 */ }
+        try { chunk.value.close() } catch { /* ignore */ }
+      }
+    })()
+
+    setBadge('中继中', 'live')
+    el.liveHint.textContent = '已切换到隧道中继模式（P2P 未打通，音频经信令隧道转发）。'
+    startRelayStats()
+  } catch (err) {
+    console.error('[relay] 启动失败', err)
+    el.liveHint.textContent = '中继模式启动失败：' + err.message
+    stopRelay()
+  }
+}
+
+function stopRelay () {
+  const r = state.relay
+  if (!r || (!r.active && !r.encoder && !r.ctx)) return
+  r.active = false
+  try { r.reader && r.reader.cancel() } catch { /* ignore */ }
+  try { r.encoder && r.encoder.state !== 'closed' && r.encoder.close() } catch { /* ignore */ }
+  try { r.ctx && r.ctx.state !== 'closed' && r.ctx.close() } catch { /* ignore */ }
+  state.relay = { active: false, encoder: null, ctx: null, reader: null, bytes: 0, prevBytes: 0, prevTs: 0 }
+}
+
+function startRelayStats () {
+  if (state.statsTimer) clearInterval(state.statsTimer)
+  state.statsTimer = setInterval(() => {
+    const r = state.relay
+    if (!r.active) return
+    const now = performance.now()
+    if (r.prevTs) {
+      const dt = (now - r.prevTs) / 1000
+      const kbps = Math.round(((r.bytes - r.prevBytes) * 8) / dt / 1000)
+      el.stBitrate.textContent = kbps + ' kbps'
+    }
+    r.prevBytes = r.bytes
+    r.prevTs = now
+    el.stRtt.textContent = '—'
+    el.stLoss.textContent = 'TCP'
+    el.stRoute.textContent = '中继隧道'
+  }, 1000)
+}
+
+// ---------- 统计 ----------
+function readRoute (pc, report) {
+  let selectedId = null
+  report.forEach((r) => {
+    if (r.type === 'transport' && r.selectedCandidatePairId) selectedId = r.selectedCandidatePairId
+  })
+  let pair = selectedId ? report.get(selectedId) : null
+  if (!pair) {
+    report.forEach((r) => {
+      if (r.type === 'candidate-pair' && (r.selected || r.nominated) && r.state === 'succeeded') pair = r
+    })
+  }
+  if (!pair) return '—'
+  const local = report.get(pair.localCandidateId)
+  const remote = report.get(pair.remoteCandidateId)
+  const relay = [local, remote].some((c) => c && c.candidateType === 'relay')
+  return relay ? '中继 TURN' : '直连 P2P'
+}
+
+function startStats () {
+  if (state.statsTimer) clearInterval(state.statsTimer)
+  state.statsTimer = setInterval(async () => {
+    const pc = state.pc
+    if (!pc) return
+    let report
+    try { report = await pc.getStats() } catch { return }
+
+    let outbound = null
+    let remoteIn = null
+    report.forEach((r) => {
+      if (r.type === 'outbound-rtp' && r.kind === 'audio') outbound = r
+      if (r.type === 'remote-inbound-rtp' && r.kind === 'audio') remoteIn = r
+    })
+    if (!outbound) return
+
+    const now = outbound.timestamp || performance.now()
+    if (state.prevTs && now > state.prevTs) {
+      const dt = (now - state.prevTs) / 1000
+      const kbps = Math.round(((outbound.bytesSent - state.prevBytesSent) * 8) / dt / 1000)
+      el.stBitrate.textContent = kbps + ' kbps'
+    }
+    state.prevBytesSent = outbound.bytesSent || 0
+    state.prevTs = now
+
+    if (remoteIn) {
+      if (remoteIn.roundTripTime != null) el.stRtt.textContent = Math.round(remoteIn.roundTripTime * 1000) + ' ms'
+      const lost = remoteIn.packetsLost || 0
+      const sent = outbound.packetsSent || 0
+      const loss = sent > 0 ? (lost / sent) * 100 : 0
+      el.stLoss.textContent = loss.toFixed(loss < 1 ? 1 : 0) + '%'
+    }
+
+    el.stRoute.textContent = readRoute(pc, report)
+  }, 1000)
+}
+
+// ---------- 停止 ----------
+function stopCapture () {
+  if (state.stream) {
+    state.stream.getTracks().forEach((t) => { try { t.stop() } catch { /* ignore */ } })
+    state.stream = null
+  }
+  stopMeter()
+}
+
+function stopAll () {
+  state.wanted = false
+  if (state.retryTimer) {
+    clearTimeout(state.retryTimer)
+    state.retryTimer = null
+  }
+  send({ t: 'bye' })
+  closeWs()
+  teardownPeer()
+  stopRelay()
+  stopCapture()
+  state.room = null
+  state.joinUrl = ''
+
+  showOnly(el.setupCard)
+  setNet('未启动')
+  setBadge('等待手机', 'wait')
+  el.roomCode.textContent = '------'
+  el.joinUrl.textContent = ''
+  el.qrImg.classList.add('hidden')
+  el.qrImg.removeAttribute('src')
+  el.qrHint.classList.remove('hidden')
+  el.qrHint.textContent = '填入隧道域名后可生成二维码'
+  el.iceHint.textContent = ''
+  el.stBitrate.textContent = '—'
+  el.stRtt.textContent = '—'
+  el.stLoss.textContent = '—'
+  el.stRoute.textContent = '—'
+}
+
+// ---------- 复制链接 ----------
+async function copyJoinUrl () {
+  if (!state.joinUrl) {
+    el.btnCopy.textContent = '无可复制链接'
+    setTimeout(() => { el.btnCopy.textContent = '复制链接' }, 1500)
+    return
+  }
+  try {
+    await navigator.clipboard.writeText(state.joinUrl)
+    el.btnCopy.textContent = '已复制'
+  } catch {
+    el.btnCopy.textContent = '复制失败'
+  }
+  setTimeout(() => { el.btnCopy.textContent = '复制链接' }, 1500)
+}
+
+// ---------- 初始化 ----------
+function init () {
+  try {
+    el.serverUrl.value = localStorage.getItem('pclink.serverUrl') || 'http://127.0.0.1:7801'
+    el.publicUrl.value = localStorage.getItem('pclink.publicUrl') || ''
+  } catch { /* ignore */ }
+
+  window.pclink.appInfo().then((info) => {
+    el.version.textContent = `v${info.version} · Electron ${info.electron}`
+  }).catch(() => {})
+
+  el.btnStart.addEventListener('click', start)
+  el.btnStop.addEventListener('click', stopAll)
+  el.btnCopy.addEventListener('click', copyJoinUrl)
+
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') stopAll()
+  })
+
+  // 电脑端网络恢复时立即重连信令
+  window.addEventListener('online', () => {
+    if (state.wanted && (!state.ws || state.ws.readyState !== WebSocket.OPEN)) openWs()
+  })
+
+  applyBootstrap()
+}
+
+// 一键启动（start.cmd → scripts/launch.js）或打包 exe 传入的参数
+function handleBootstrap (info) {
+  if (!info) return
+  if (info.serverUrl) el.serverUrl.value = info.serverUrl
+  if (info.publicUrl) {
+    el.publicUrl.value = info.publicUrl
+    if (!state.wanted) el.setupHint.textContent = '已自动填入公网地址，正在开始共享…'
+  }
+  if (info.autostart && !state.wanted) {
+    // 桌面端已拿到采集授权（setDisplayMediaRequestHandler），可直接开始；
+    // 个别环境如要求手势，会提示用户点一下按钮。
+    setTimeout(() => { if (!state.wanted) start() }, 800)
+  }
+}
+
+async function applyBootstrap () {
+  try {
+    const info = await window.pclink.bootstrap()
+    handleBootstrap(info)
+    // 打包 exe：隧道建好后主进程会再次推送地址
+    window.pclink.onBootstrapUpdated(handleBootstrap)
+  } catch { /* 手动启动模式 */ }
+}
+
+// 调试句柄：开发者工具控制台可直接查看连接状态
+window.__pcdesktop = state
+
+init()

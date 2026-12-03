@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+  <meta name="theme-color" content="#0b1020">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>PC Audio Link</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/icon-512.png">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <main class="app">
+    <header class="top">
+      <div class="brand">
+        <span class="logo"></span>
+        <span>PC Audio Link</span>
+      </div>
+      <span class="net" id="netState">离线</span>
+    </header>
+
+    <!-- 连接视图 -->
+    <section class="view" id="viewConnect">
+      <div class="hero">
+        <h1>电脑声音<br>蓝牙耳机听</h1>
+        <p class="lead">电脑负责采集系统声音，手机负责用已连接的蓝牙耳机播放。</p>
+      </div>
+
+      <div class="card">
+        <label class="field-label" for="codeInput">配对码</label>
+        <input id="codeInput" class="code-input" type="tel" inputmode="numeric" pattern="[0-9]*"
+               maxlength="6" autocomplete="one-time-code" placeholder="000000">
+        <button id="btnConnect" class="btn primary">连接电脑</button>
+        <p class="hint" id="connectHint">在电脑端点击「开始共享」后，输入屏幕上显示的 6 位配对码，或直接扫码。</p>
+      </div>
+
+      <div class="card tips">
+        <h2>使用前确认</h2>
+        <ul>
+          <li>手机已连接蓝牙耳机，并确认媒体音频走耳机。</li>
+          <li>电脑端保持运行，配对码 12 小时内有效。</li>
+          <li>首次播放需要点一下「连接电脑」，浏览器才允许自动出声。</li>
+        </ul>
+        <button id="btnToneConnect" class="btn ghost small">先测试耳机出声</button>
+      </div>
+    </section>
+
+    <!-- 播放视图 -->
+    <section class="view hidden" id="viewStream">
+      <div class="orb" id="orb">
+        <div class="orb-core"></div>
+      </div>
+      <div class="state" id="streamState">正在建立连接…</div>
+      <div class="substate" id="subState"></div>
+
+      <div class="card">
+        <div class="volume-row">
+          <button id="btnMute" class="btn icon" aria-label="静音">静音</button>
+          <input id="volume" type="range" min="0" max="100" value="100" aria-label="音量">
+          <span class="volume-num" id="volLabel">100%</span>
+        </div>
+
+        <div class="stats">
+          <div class="cell"><label>码率</label><b id="stBitrate">—</b></div>
+          <div class="cell"><label>丢包</label><b id="stLoss">—</b></div>
+          <div class="cell"><label>抖动</label><b id="stJitter">—</b></div>
+          <div class="cell"><label>缓冲</label><b id="stBuffer">—</b></div>
+          <div class="cell"><label>链路</label><b id="stRoute">—</b></div>
+          <div class="cell"><label>时长</label><b id="stUptime">—</b></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <label class="toggle">
+          <input type="checkbox" id="lowLatency">
+          <span>低延迟模式（缓冲更小，弱网可能卡顿）</span>
+        </label>
+        <label class="toggle">
+          <input type="checkbox" id="wakeLock" checked>
+          <span>保持屏幕常亮（后台播放时可选关闭以省电）</span>
+        </label>
+        <div class="row gap">
+          <button id="btnTone" class="btn ghost">测试耳机</button>
+          <button id="btnReconnect" class="btn ghost">重新连接</button>
+          <button id="btnDisconnect" class="btn ghost danger">断开</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <audio id="audio" autoplay playsinline></audio>
+  <button id="btnResume" class="resume hidden">点击继续播放</button>
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,22 @@
+{
+  "name": "pclink-desktop",
+  "private": true,
+  "version": "1.0.0",
+  "description": "PC Audio Link 桌面端：采集 Windows 系统声音并通过 WebRTC 推送到手机",
+  "author": "PC Audio Link",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "smoke": "electron . --smoke",
+    "e2e": "electron e2e.js",
+    "e2e:relay": "electron e2e.js --relay",
+    "dist": "node ../scripts/pack.js"
+  },
+  "dependencies": {
+    "qrcode": "^1.5.4"
+  },
+  "devDependencies": {
+    "@electron/packager": "^20.3.1",
+    "electron": "^33.0.0"
+  }
+}

@@ -1,0 +1,837 @@
+'use strict'
+
+/* PC Audio Link - 手机端（PWA）
+ * 只接收音频，不采集麦克风，因此没有回声问题。
+ */
+
+const $ = (sel) => document.querySelector(sel)
+
+const el = {
+  net: $('#netState'),
+  viewConnect: $('#viewConnect'),
+  viewStream: $('#viewStream'),
+  codeInput: $('#codeInput'),
+  btnConnect: $('#btnConnect'),
+  btnToneConnect: $('#btnToneConnect'),
+  btnTone: $('#btnTone'),
+  btnReconnect: $('#btnReconnect'),
+  btnDisconnect: $('#btnDisconnect'),
+  streamState: $('#streamState'),
+  subState: $('#subState'),
+  orb: $('#orb'),
+  audio: $('#audio'),
+  volume: $('#volume'),
+  volLabel: $('#volLabel'),
+  btnMute: $('#btnMute'),
+  wakeLock: $('#wakeLock'),
+  lowLatency: $('#lowLatency'),
+  resume: $('#btnResume'),
+  toast: $('#toast'),
+  stBitrate: $('#stBitrate'),
+  stLoss: $('#stLoss'),
+  stJitter: $('#stJitter'),
+  stBuffer: $('#stBuffer'),
+  stRoute: $('#stRoute'),
+  stUptime: $('#stUptime')
+}
+
+const state = {
+  ws: null,
+  pc: null,
+  code: '',
+  iceServers: [],
+  wanted: false,
+  retryTimer: null,
+  pendingCandidates: [],
+  remoteSet: false,
+  statsTimer: null,
+  prevBytes: 0,
+  prevTs: 0,
+  connectedAt: 0,
+  wakeLock: null,
+  muted: false,
+  lastVolume: 1,
+  lowLatency: false,
+  // 隧道中继播放（P2P 打不通时由电脑端切换过来）
+  relay: { active: false, decoder: null, ctx: null, gain: null, nextTime: 0, bytes: 0, frames: 0, prevBytes: 0, prevTs: 0, ts: 0 }
+}
+
+// ---------- 小工具 ----------
+let toastTimer = null
+function toast (text, ms = 2600) {
+  el.toast.textContent = text
+  el.toast.classList.remove('hidden')
+  clearTimeout(toastTimer)
+  toastTimer = setTimeout(() => el.toast.classList.add('hidden'), ms)
+}
+
+function setNet (text, cls) {
+  el.net.textContent = text
+  el.net.className = 'net' + (cls ? ' ' + cls : '')
+}
+
+function setStreamState (text, sub = '') {
+  el.streamState.textContent = text
+  el.subState.textContent = sub
+}
+
+function setOrb (mode) {
+  el.orb.className = 'orb' + (mode ? ' ' + mode : '')
+}
+
+function formatBytesRate (bytes, seconds) {
+  if (!bytes || !seconds) return '—'
+  const kbps = Math.round((bytes * 8) / seconds / 1000)
+  return kbps + ' kbps'
+}
+
+function formatDuration (ms) {
+  const s = Math.max(0, Math.floor(ms / 1000))
+  const m = Math.floor(s / 60)
+  return `${String(m).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`
+}
+
+// ---------- 音频播放 ----------
+function tryPlay () {
+  const p = el.audio.play()
+  if (p && typeof p.catch === 'function') {
+    p.then(() => el.resume.classList.add('hidden'))
+      .catch(() => el.resume.classList.remove('hidden'))
+  }
+}
+
+el.resume.addEventListener('click', () => {
+  tryPlay()
+  el.resume.classList.add('hidden')
+})
+
+function bindRemoteStream (stream) {
+  el.audio.srcObject = stream
+  tryPlay()
+}
+
+// 耳机测试音：确认 Android 当前的媒体输出确实是蓝牙耳机
+let toneCtx = null
+function playTestTone () {
+  try {
+    toneCtx = toneCtx || new (window.AudioContext || window.webkitAudioContext)()
+    if (toneCtx.state === 'suspended') toneCtx.resume()
+    const now = toneCtx.currentTime
+    const osc = toneCtx.createOscillator()
+    const gain = toneCtx.createGain()
+    osc.type = 'sine'
+    osc.frequency.setValueAtTime(660, now)
+    osc.frequency.setValueAtTime(880, now + 0.22)
+    gain.gain.setValueAtTime(0.0001, now)
+    gain.gain.exponentialRampToValueAtTime(0.16, now + 0.03)
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.5)
+    osc.connect(gain).connect(toneCtx.destination)
+    osc.start(now)
+    osc.stop(now + 0.55)
+  } catch (err) {
+    toast('测试音播放失败：' + err.message)
+  }
+}
+
+// ---------- 音量 ----------
+function applyVolume (value) {
+  const v = Math.min(1, Math.max(0, value))
+  el.audio.volume = v
+  el.volume.value = String(Math.round(v * 100))
+  el.volLabel.textContent = Math.round(v * 100) + '%'
+  el.btnMute.textContent = v === 0 ? '取消静音' : '静音'
+}
+
+el.volume.addEventListener('input', () => {
+  const v = Number(el.volume.value) / 100
+  if (v > 0) state.lastVolume = v
+  state.muted = v === 0
+  applyVolume(v)
+  try { localStorage.setItem('pclink.volume', String(v)) } catch { /* ignore */ }
+})
+
+el.btnMute.addEventListener('click', () => {
+  if (state.muted) {
+    applyVolume(state.lastVolume || 1)
+    state.muted = false
+  } else {
+    state.lastVolume = Number(el.volume.value) / 100 || 1
+    applyVolume(0)
+    state.muted = true
+  }
+})
+
+// ---------- 低延迟参数 ----------
+// 普通模式：120ms 缓冲，抗抖动；低延迟模式：50ms 缓冲，卡顿风险更高
+function relayTiming () {
+  return state.lowLatency
+    ? { target: 0.05, maxDrift: 0.3, minAnchor: 0.01 }
+    : { target: 0.12, maxDrift: 0.6, minAnchor: 0.01 }
+}
+
+function applyLowLatency () {
+  el.lowLatency.checked = state.lowLatency
+  if (state.pc) tuneReceiver(state.pc)
+  // 中继模式正在播放时，立即调整缓冲
+  if (state.relay.active && state.relay.ctx) {
+    const { target } = relayTiming()
+    state.relay.nextTime = state.relay.ctx.currentTime + target
+  }
+}
+
+// ---------- 屏幕常亮 ----------
+async function acquireWakeLock () {
+  if (!el.wakeLock.checked) return
+  if (!('wakeLock' in navigator)) return
+  try {
+    state.wakeLock = await navigator.wakeLock.request('screen')
+    state.wakeLock.addEventListener('release', () => { state.wakeLock = null })
+  } catch { /* 用户可能拒绝或省电模式 */ }
+}
+
+async function releaseWakeLock () {
+  if (state.wakeLock) {
+    try { await state.wakeLock.release() } catch { /* ignore */ }
+    state.wakeLock = null
+  }
+}
+
+el.wakeLock.addEventListener('change', () => {
+  if (el.wakeLock.checked) acquireWakeLock()
+  else releaseWakeLock()
+})
+
+el.lowLatency.addEventListener('change', () => {
+  state.lowLatency = el.lowLatency.checked
+  try { localStorage.setItem('pclink.lowLatency', state.lowLatency ? '1' : '0') } catch { /* ignore */ }
+  applyLowLatency()
+  toast(state.lowLatency ? '已开启低延迟模式（约 50ms 缓冲）' : '已切换普通模式（约 120ms 缓冲）')
+})
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && state.wanted) acquireWakeLock()
+})
+
+// ---------- WebSocket 信令 ----------
+function wsUrl () {
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
+  return `${proto}//${location.host}/ws`
+}
+
+function send (obj) {
+  if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+    state.ws.send(JSON.stringify(obj))
+    return true
+  }
+  return false
+}
+
+function openWs () {
+  closeWs()
+
+  let ws
+  try {
+    ws = new WebSocket(wsUrl())
+  } catch (err) {
+    setNet('连接失败', 'error')
+    return
+  }
+  state.ws = ws
+  setNet('连接中…')
+  ws.binaryType = 'arraybuffer'
+
+  ws.onopen = () => {
+    setNet('在线', 'online')
+    send({ t: 'hello', role: 'phone', code: state.code })
+  }
+
+  ws.onmessage = (ev) => {
+    // 二进制帧 = 中继音频（Opus）
+    if (ev.data instanceof ArrayBuffer) {
+      handleRelayFrame(ev.data)
+      return
+    }
+    let msg
+    try { msg = JSON.parse(ev.data) } catch { return }
+    handleMessage(msg)
+  }
+
+  ws.onclose = () => {
+    if (state.ws === ws) state.ws = null
+    if (!state.wanted) return
+    setNet('已断开', 'error')
+    if (state.relay.active) stopRelayPlayback()
+    setStreamState(state.pc ? '信令断开，音频继续中' : '信令断开，正在重连…')
+    scheduleReconnect()
+  }
+
+  ws.onerror = () => {
+    setNet('网络错误', 'error')
+  }
+}
+
+function closeWs () {
+  if (state.ws) {
+    const ws = state.ws
+    state.ws = null
+    try { ws.close() } catch { /* ignore */ }
+  }
+}
+
+function scheduleReconnect () {
+  if (state.retryTimer) return
+  state.retryTimer = setTimeout(() => {
+    state.retryTimer = null
+    if (state.wanted) openWs()
+  }, 2000)
+}
+
+// 网络切换（Wi-Fi ⇄ 4G）时立即重连，不等 TCP 超时
+function forceReconnect (reason) {
+  if (!state.wanted) return
+  console.log('[net] 立即重连:', reason)
+  if (state.retryTimer) {
+    clearTimeout(state.retryTimer)
+    state.retryTimer = null
+  }
+  if (state.relay.active) stopRelayPlayback()
+  closeWs()
+  setStreamState('网络切换，正在重连…')
+  setTimeout(() => { if (state.wanted) openWs() }, 300)
+}
+
+window.addEventListener('online', () => forceReconnect('网络恢复'))
+window.addEventListener('offline', () => {
+  if (state.wanted) {
+    setNet('无网络', 'error')
+    setStreamState('设备已离线', '等待网络恢复后自动重连')
+  }
+})
+
+if (navigator.connection && navigator.connection.addEventListener) {
+  navigator.connection.addEventListener('change', () => {
+    if (!state.wanted) return
+    const wsBad = !state.ws || state.ws.readyState !== WebSocket.OPEN
+    const pcBad = !state.pc || state.pc.connectionState === 'failed' || state.pc.connectionState === 'disconnected'
+    if (wsBad || pcBad) forceReconnect('网络类型变化')
+  })
+}
+
+// ---------- 信令消息 ----------
+function handleMessage (msg) {
+  switch (msg.t) {
+    case 'hello-ok':
+      state.iceServers = msg.iceServers || []
+      if (msg.peers && msg.peers.desktop) {
+        setStreamState('已配对，正在等待电脑推流…')
+      } else {
+        setStreamState('已配对，等待电脑端…', '请确认电脑端仍在共享')
+      }
+      setOrb('wait')
+      break
+
+    case 'peer-joined':
+      if (msg.role === 'desktop') {
+        setStreamState('电脑已上线，正在建立音频…')
+      }
+      break
+
+    case 'peer-left':
+      setStreamState('电脑已断开', '在电脑端重新点击「开始共享」')
+      setOrb('')
+      teardownPeer()
+      stopRelayPlayback()
+      break
+
+    case 'relay':
+      // 电脑端决定走隧道中继
+      if (msg.action === 'start') startRelayPlayback(msg.format || {})
+      break
+
+    case 'signal':
+      handleSignal(msg.data)
+      break
+
+    case 'error':
+      toast(msg.message || '发生错误')
+      if (msg.code === 'room_not_found' || msg.code === 'room_expired' || msg.code === 'room_closed' || msg.code === 'replaced') {
+        setNet('配对失败', 'error')
+        setStreamState(msg.message)
+        stopAll(false)
+      }
+      break
+  }
+}
+
+async function handleSignal (data) {
+  if (!data || !data.kind) return
+
+  if (data.kind === 'offer') {
+    await handleOffer(data.payload)
+    return
+  }
+
+  if (data.kind === 'answer') {
+    if (state.pc && !state.pc.currentRemoteDescription) {
+      try { await state.pc.setRemoteDescription(data.payload) } catch (err) {
+        console.warn('setRemoteDescription(answer) 失败', err)
+      }
+    }
+    return
+  }
+
+  if (data.kind === 'candidate' && data.payload) {
+    if (state.pc && state.remoteSet) {
+      try { await state.pc.addIceCandidate(data.payload) } catch { /* ignore */ }
+    } else {
+      if (state.pendingCandidates.length < 200) state.pendingCandidates.push(data.payload)
+    }
+  }
+}
+
+async function flushCandidates () {
+  const list = state.pendingCandidates.splice(0)
+  for (const c of list) {
+    try { await state.pc.addIceCandidate(c) } catch { /* ignore */ }
+  }
+}
+
+function teardownPeer () {
+  if (state.statsTimer) {
+    clearInterval(state.statsTimer)
+    state.statsTimer = null
+  }
+  if (state.pc) {
+    try {
+      state.pc.getSenders().forEach((s) => { try { s.track && s.track.stop() } catch { /* ignore */ } })
+      state.pc.close()
+    } catch { /* ignore */ }
+    state.pc = null
+  }
+  state.remoteSet = false
+  state.pendingCandidates = []
+  state.prevBytes = 0
+  state.prevTs = 0
+  state.connectedAt = 0
+  el.audio.srcObject = null
+}
+
+// ---------- 隧道中继播放（P2P 打不通时，音频经信令隧道转发） ----------
+function ensureRelayCtx () {
+  if (!state.relay.ctx || state.relay.ctx.state === 'closed') {
+    state.relay.ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000 })
+  }
+  if (state.relay.ctx.state === 'suspended') {
+    state.relay.ctx.resume().catch(() => {})
+  }
+  return state.relay.ctx
+}
+
+function startRelayPlayback (format = {}) {
+  teardownPeer()
+  stopRelayPlayback()
+
+  if (typeof window.AudioDecoder !== 'function' || typeof window.EncodedAudioChunk !== 'function') {
+    setStreamState('当前浏览器不支持中继解码', '请更新 Chrome / Edge 到最新版本')
+    setOrb('')
+    return
+  }
+
+  try {
+    ensureRelayCtx()
+    const ctx = state.relay.ctx
+    const gain = ctx.createGain()
+    gain.gain.value = 1
+    // 关键：把中继音频接到一个媒体流，再交给 <audio> 元素出声。
+    // 纯 AudioContext 直出时 Chrome 不把它当成“正在播放媒体”，锁屏后会挂起页面；
+    // 走 <audio> 元素则会保持后台播放，并产生系统媒体通知。
+    const relayDest = ctx.createMediaStreamDestination()
+    gain.connect(relayDest)
+
+    const decoder = new AudioDecoder({
+      output: (data) => scheduleRelayAudio(data),
+      error: (err) => {
+        console.error('[relay] 解码错误', err)
+        toast('中继解码失败：' + err.message)
+      }
+    })
+    decoder.configure({
+      codec: 'opus',
+      sampleRate: format.sampleRate || 48000,
+      numberOfChannels: format.channels || 2
+    })
+
+    state.relay.active = true
+    state.relay.decoder = decoder
+    state.relay.gain = gain
+    state.relay.nextTime = 0
+    state.relay.ts = 0
+    state.relay.bytes = 0
+    state.relay.frames = 0
+    state.relay.prevBytes = 0
+    state.relay.prevTs = 0
+    state.connectedAt = Date.now()
+
+    el.audio.srcObject = relayDest.stream
+    el.audio.volume = Number(el.volume.value) / 100
+    tryPlay()
+    if ('mediaSession' in navigator) {
+      try { navigator.mediaSession.playbackState = 'playing' } catch { /* ignore */ }
+    }
+    setStreamState('正在播放电脑声音', state.lowLatency ? '中继模式 · 低延迟' : '中继模式（P2P 未打通，音频经隧道转发）')
+    setOrb('live')
+    setNet('已连接', 'online')
+    startRelayStats()
+  } catch (err) {
+    console.error('[relay] 启动失败', err)
+    setStreamState('中继启动失败：' + err.message)
+  }
+}
+
+function stopRelayPlayback () {
+  const r = state.relay
+  if (!r) return
+  if (r.decoder) {
+    try { if (r.decoder.state !== 'closed') r.decoder.close() } catch { /* ignore */ }
+  }
+  if (r.ctx) {
+    try { r.ctx.close() } catch { /* ignore */ }
+  }
+  if (state.statsTimer) {
+    clearInterval(state.statsTimer)
+    state.statsTimer = null
+  }
+  if (el.audio.srcObject instanceof MediaStream) el.audio.srcObject = null
+  if ('mediaSession' in navigator) {
+    try { navigator.mediaSession.playbackState = 'none' } catch { /* ignore */ }
+  }
+  state.relay = { active: false, decoder: null, ctx: null, gain: null, nextTime: 0, bytes: 0, frames: 0, prevBytes: 0, prevTs: 0, ts: 0 }
+}
+
+function handleRelayFrame (buf) {
+  const r = state.relay
+  if (!r.active || !r.decoder) return
+  r.bytes += buf.byteLength
+  // Opus 帧间隔 20ms，时间戳仅作占位，实际播放节奏按解码后的帧长排
+  r.ts += 20000
+  if (r.decoder.state !== 'configured') return
+  try {
+    r.decoder.decode(new EncodedAudioChunk({
+      type: 'key',
+      timestamp: r.ts,
+      data: new Uint8Array(buf)
+    }))
+  } catch {
+    // 解码队列拥堵时丢弃该帧
+  }
+}
+
+function scheduleRelayAudio (data) {
+  const r = state.relay
+  try {
+    const ctx = r.ctx
+    if (!r.active || !ctx) return
+
+    const rate = data.sampleRate || 48000
+    const channels = Math.min(2, data.numberOfChannels || 1)
+    const frames = data.numberOfFrames
+    const duration = frames / rate
+    if (!frames) return
+
+    const buffer = ctx.createBuffer(channels, frames, rate)
+    const plane = new Float32Array(frames)
+    for (let ch = 0; ch < channels; ch++) {
+      data.copyTo(plane, { planeIndex: ch, format: 'f32-planar' })
+      buffer.getChannelData(ch).set(plane)
+    }
+
+    const now = ctx.currentTime
+    // 欠载或缓冲过多时重对齐，目标提前量由低延迟模式决定
+    const { target, minAnchor, maxDrift } = relayTiming()
+    if (r.nextTime < now + minAnchor || r.nextTime > now + maxDrift) {
+      r.nextTime = now + target
+    }
+
+    const src = ctx.createBufferSource()
+    src.buffer = buffer
+    src.connect(r.gain || ctx.destination)
+    src.start(r.nextTime)
+    r.nextTime += duration
+    r.frames += 1
+  } catch (err) {
+    console.warn('[relay] 调度失败', err)
+  } finally {
+    try { data.close() } catch { /* ignore */ }
+  }
+}
+
+function startRelayStats () {
+  if (state.statsTimer) {
+    clearInterval(state.statsTimer)
+    state.statsTimer = null
+  }
+  state.statsTimer = setInterval(() => {
+    const r = state.relay
+    if (!r.active) return
+    const now = performance.now()
+    const dt = r.prevTs ? (now - r.prevTs) / 1000 : 0
+    if (dt > 0) {
+      const kbps = Math.round(((r.bytes - r.prevBytes) * 8) / dt / 1000)
+      el.stBitrate.textContent = kbps + ' kbps'
+    }
+    r.prevBytes = r.bytes
+    r.prevTs = now
+    el.stLoss.textContent = 'TCP'
+    el.stJitter.textContent = '—'
+    const bufMs = r.nextTime && r.ctx ? Math.max(0, Math.round((r.nextTime - r.ctx.currentTime) * 1000)) : 0
+    el.stBuffer.textContent = bufMs ? bufMs + ' ms' : '—'
+    el.stRoute.textContent = '中继隧道'
+    if (state.connectedAt) el.stUptime.textContent = formatDuration(Date.now() - state.connectedAt)
+  }, 1000)
+}
+
+function tuneReceiver (pc) {
+  const delay = state.lowLatency ? 0.02 : 0.05
+  const jitterTarget = state.lowLatency ? 30 : 60
+  for (const receiver of pc.getReceivers()) {
+    // 尽量压低播放缓冲，交互场景更跟手；抖动大时可调高
+    try { receiver.playoutDelayHint = delay } catch { /* ignore */ }
+    try { receiver.jitterBufferTarget = jitterTarget } catch { /* ignore */ }
+  }
+}
+
+async function handleOffer (offer) {
+  teardownPeer()
+  stopRelayPlayback()
+
+  const pc = new RTCPeerConnection({
+    iceServers: state.iceServers,
+    bundlePolicy: 'max-bundle',
+    rtcpMuxPolicy: 'require'
+  })
+  state.pc = pc
+
+  pc.ontrack = (ev) => {
+    const stream = ev.streams && ev.streams[0] ? ev.streams[0] : new MediaStream([ev.track])
+    bindRemoteStream(stream)
+    tuneReceiver(pc)
+    state.connectedAt = Date.now()
+    setStreamState('正在播放电脑声音')
+    setOrb('live')
+    startStats()
+  }
+
+  pc.onicecandidate = (ev) => {
+    if (ev.candidate) send({ t: 'signal', data: { kind: 'candidate', payload: ev.candidate } })
+  }
+
+  pc.onconnectionstatechange = () => {
+    const s = pc.connectionState
+    if (s === 'connected') {
+      setStreamState('正在播放电脑声音')
+      setOrb('live')
+      setNet('已连接', 'online')
+    } else if (s === 'disconnected') {
+      setStreamState('连接不稳定，正在恢复…')
+      setOrb('wait')
+    } else if (s === 'failed') {
+      setStreamState('连接失败，正在重试…')
+      setOrb('')
+      try { pc.restartIce() } catch { /* ignore */ }
+      scheduleReconnect()
+    }
+  }
+
+  try {
+    await pc.setRemoteDescription(offer)
+    state.remoteSet = true
+    await flushCandidates()
+    const answer = await pc.createAnswer()
+    await pc.setLocalDescription(answer)
+    tuneReceiver(pc)
+    send({ t: 'signal', data: { kind: 'answer', payload: pc.localDescription } })
+    setStreamState('已应答，等待音频…')
+  } catch (err) {
+    console.error('处理 offer 失败', err)
+    setStreamState('协商失败：' + err.message)
+    teardownPeer()
+  }
+}
+
+// ---------- 统计 ----------
+async function readRoute (pc, report) {
+  let selectedId = null
+  report.forEach((r) => {
+    if (r.type === 'transport' && r.selectedCandidatePairId) selectedId = r.selectedCandidatePairId
+  })
+  let pair = selectedId ? report.get(selectedId) : null
+  if (!pair) {
+    report.forEach((r) => {
+      if (r.type === 'candidate-pair' && (r.selected || r.nominated) && r.state === 'succeeded') pair = r
+    })
+  }
+  if (!pair) return '—'
+  const local = report.get(pair.localCandidateId)
+  const remote = report.get(pair.remoteCandidateId)
+  const relay = [local, remote].some((c) => c && c.candidateType === 'relay')
+  return relay ? '中继 TURN' : '直连 P2P'
+}
+
+function startStats () {
+  if (state.statsTimer) clearInterval(state.statsTimer)
+  state.statsTimer = setInterval(async () => {
+    const pc = state.pc
+    if (!pc || pc.connectionState === 'closed') return
+    let report
+    try { report = await pc.getStats() } catch { return }
+
+    let inbound = null
+    report.forEach((r) => {
+      if (r.type === 'inbound-rtp' && r.kind === 'audio') inbound = r
+    })
+    if (!inbound) return
+
+    const now = inbound.timestamp || performance.now()
+    if (state.prevTs && now > state.prevTs) {
+      const dt = (now - state.prevTs) / 1000
+      el.stBitrate.textContent = formatBytesRate(inbound.bytesReceived - state.prevBytes, dt)
+    }
+    state.prevBytes = inbound.bytesReceived || 0
+    state.prevTs = now
+
+    const total = (inbound.packetsReceived || 0) + (inbound.packetsLost || 0)
+    const loss = total > 0 ? ((inbound.packetsLost || 0) / total) * 100 : 0
+    el.stLoss.textContent = loss.toFixed(loss < 1 ? 1 : 0) + '%'
+    el.stJitter.textContent = Math.round((inbound.jitter || 0) * 1000) + ' ms'
+
+    if (inbound.jitterBufferDelay != null && inbound.jitterBufferEmittedCount > 0) {
+      const ms = (inbound.jitterBufferDelay / inbound.jitterBufferEmittedCount) * 1000
+      el.stBuffer.textContent = Math.round(ms) + ' ms'
+    } else {
+      el.stBuffer.textContent = '—'
+    }
+
+    el.stRoute.textContent = await readRoute(pc, report)
+    if (state.connectedAt) el.stUptime.textContent = formatDuration(Date.now() - state.connectedAt)
+  }, 1000)
+}
+
+// ---------- 连接 / 断开 ----------
+function connect (code) {
+  const c = String(code || '').trim()
+  if (!/^\d{6}$/.test(c)) {
+    toast('请输入 6 位数字配对码')
+    return
+  }
+  state.code = c
+  state.wanted = true
+  try { localStorage.setItem('pclink.code', c) } catch { /* ignore */ }
+
+  const url = new URL(location.href)
+  url.searchParams.set('c', c)
+  history.replaceState(null, '', url.toString())
+
+  el.viewConnect.classList.add('hidden')
+  el.viewStream.classList.remove('hidden')
+  setStreamState('正在连接信令服务…')
+  setOrb('wait')
+  openWs()
+  acquireWakeLock()
+  setupMediaSession()
+}
+
+function stopAll (updateUrl = true) {
+  state.wanted = false
+  if (state.retryTimer) {
+    clearTimeout(state.retryTimer)
+    state.retryTimer = null
+  }
+  send({ t: 'bye' })
+  closeWs()
+  teardownPeer()
+  stopRelayPlayback()
+  releaseWakeLock()
+
+  el.viewStream.classList.add('hidden')
+  el.viewConnect.classList.remove('hidden')
+  setNet('离线')
+  setStreamState('')
+
+  if (updateUrl) {
+    const url = new URL(location.href)
+    url.searchParams.delete('c')
+    history.replaceState(null, '', url.toString())
+  }
+}
+
+el.btnConnect.addEventListener('click', () => connect(el.codeInput.value))
+el.codeInput.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Enter') connect(el.codeInput.value)
+})
+el.codeInput.addEventListener('input', () => {
+  el.codeInput.value = el.codeInput.value.replace(/\D/g, '').slice(0, 6)
+})
+
+el.btnDisconnect.addEventListener('click', () => stopAll())
+el.btnReconnect.addEventListener('click', () => {
+  teardownPeer()
+  setStreamState('正在重新连接…')
+  openWs()
+})
+el.btnTone.addEventListener('click', playTestTone)
+el.btnToneConnect.addEventListener('click', playTestTone)
+
+function setupMediaSession () {
+  if (!('mediaSession' in navigator)) return
+  try {
+    navigator.mediaSession.metadata = new window.MediaMetadata({
+      title: '电脑系统声音',
+      artist: 'PC Audio Link',
+      album: '蓝牙耳机播放'
+    })
+    navigator.mediaSession.setActionHandler('stop', () => stopAll())
+    navigator.mediaSession.setActionHandler('pause', () => el.btnMute.click())
+    navigator.mediaSession.setActionHandler('play', () => el.btnMute.click())
+  } catch { /* ignore */ }
+}
+
+// ---------- 初始化 ----------
+function init () {
+  let savedVolume = 1
+  try {
+    savedVolume = Number(localStorage.getItem('pclink.volume') ?? '1')
+    if (!Number.isFinite(savedVolume)) savedVolume = 1
+  } catch { /* ignore */ }
+  applyVolume(savedVolume)
+  state.muted = savedVolume === 0
+
+  // 低延迟模式：优先取 URL 参数 ll=1，其次取上次设置
+  try {
+    const params = new URLSearchParams(location.search)
+    const isLL = params.get('ll') === '1' || localStorage.getItem('pclink.lowLatency') === '1'
+    state.lowLatency = isLL
+  } catch { /* ignore */ }
+  applyLowLatency()
+
+  const params = new URLSearchParams(location.search)
+  const code = params.get('c') || ''
+  el.codeInput.value = code.replace(/\D/g, '').slice(0, 6)
+
+  // 扫码进入且已有配对码：仍需一次点击以解锁自动播放
+  if (el.codeInput.value.length === 6) {
+    el.btnConnect.textContent = '连接电脑（配对码已填好）'
+  }
+
+  if ('serviceWorker' in navigator && location.protocol === 'https:') {
+    navigator.serviceWorker.register('/sw.js').catch(() => {})
+  }
+}
+
+window.addEventListener('beforeunload', () => {
+  if (state.wanted) send({ t: 'bye' })
+})
+
+// 调试句柄：浏览器控制台可直接查看连接状态
+window.__pcaudio = state
+
+init()

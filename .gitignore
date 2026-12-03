@@ -1,0 +1,11 @@
+node_modules/
+dist/
+out/
+*.log
+.env
+.DS_Store
+Thumbs.db
+
+# 打包用的二进制与生成物，不入库
+tools/*.exe
+desktop/assets/icon.ico

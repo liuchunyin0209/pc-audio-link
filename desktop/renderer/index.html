@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src ws: wss: http: https:">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PC Audio Link</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main class="app">
+    <header class="top">
+      <div class="brand">
+        <span class="logo"></span>
+        <span>PC Audio Link</span>
+        <span class="tag">桌面端</span>
+      </div>
+      <span class="net" id="netState">未启动</span>
+    </header>
+
+    <!-- 1. 配置 -->
+    <section class="card" id="setupCard">
+      <h2>1 · 连接服务</h2>
+      <label class="field">
+        <span>信令服务地址</span>
+        <input id="serverUrl" type="text" spellcheck="false" placeholder="http://127.0.0.1:7801">
+      </label>
+      <label class="field">
+        <span>手机访问地址（隧道域名，可选）</span>
+        <input id="publicUrl" type="text" spellcheck="false" placeholder="https://xxxx.trycloudflare.com">
+      </label>
+      <p class="hint">
+        同局域网可直接用局域网地址；跨网络时先运行
+        <code>cloudflared tunnel --url http://localhost:7801</code>，
+        再把生成的 https 域名填到上面，手机扫码即可连上。
+      </p>
+      <div class="row gap">
+        <button id="btnStart" class="btn primary">开始共享系统声音</button>
+      </div>
+      <p class="hint" id="setupHint"></p>
+    </section>
+
+    <!-- 2. 配对 -->
+    <section class="card hidden" id="shareCard">
+      <div class="share-head">
+        <h2>2 · 手机配对</h2>
+        <button id="btnCopy" class="btn ghost small">复制链接</button>
+      </div>
+      <div class="code" id="roomCode">------</div>
+      <div class="qr-wrap">
+        <img id="qrImg" alt="配对二维码" class="hidden">
+        <p class="hint" id="qrHint">填入隧道域名后可生成二维码</p>
+      </div>
+      <p class="join-url" id="joinUrl"></p>
+      <p class="hint">手机扫码，或打开上面的链接后输入配对码。配对码 12 小时内有效。</p>
+    </section>
+
+    <!-- 3. 运行状态 -->
+    <section class="card hidden" id="liveCard">
+      <div class="live-head">
+        <h2>3 · 传输状态</h2>
+        <span class="badge" id="connBadge">等待手机</span>
+      </div>
+      <div class="meter">
+        <div class="meter-fill" id="meterFill"></div>
+      </div>
+      <p class="hint" id="liveHint">正在采集系统声音，手机连接后开始推流。</p>
+      <p class="hint" id="iceHint"></p>
+      <div class="stats">
+        <div class="cell"><label>码率</label><b id="stBitrate">—</b></div>
+        <div class="cell"><label>RTT</label><b id="stRtt">—</b></div>
+        <div class="cell"><label>丢包</label><b id="stLoss">—</b></div>
+        <div class="cell"><label>链路</label><b id="stRoute">—</b></div>
+      </div>
+      <div class="row gap">
+        <button id="btnStop" class="btn ghost danger">停止共享</button>
+      </div>
+    </section>
+
+    <footer class="foot">
+      <span id="version"></span>
+    </footer>
+  </main>
+
+  <script src="renderer.js"></script>
+</body>
+</html>

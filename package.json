@@ -1,0 +1,19 @@
+{
+  "name": "pc-audio-link",
+  "private": true,
+  "version": "1.0.0",
+  "description": "把 Windows 系统声音通过 WebRTC 低延迟推送到安卓手机，再用手机蓝牙耳机播放",
+  "scripts": {
+    "setup": "npm install --prefix server && npm install --prefix desktop",
+    "server": "node server/src/index.js",
+    "desktop": "npm --prefix desktop start",
+    "dev": "concurrently -k -n server,desktop -c cyan,magenta \"npm run server\" \"npm run desktop\"",
+    "tunnel": "node scripts/tunnel.js",
+    "e2e": "npm --prefix desktop run e2e",
+    "launch": "node scripts/launch.js",
+    "dist": "node scripts/pack.js"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.0"
+  }
+}
