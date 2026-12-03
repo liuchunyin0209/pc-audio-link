@@ -19,6 +19,10 @@ const el = {
   setupHint: $('#setupHint'),
   roomCode: $('#roomCode'),
   qrImg: $('#qrImg'),
+  qrImgWan: $('#qrImgWan'),
+  joinUrlWan: $('#joinUrlWan'),
+  lanBlock: $('#lanBlock'),
+  wanBlock: $('#wanBlock'),
   qrHint: $('#qrHint'),
   joinUrl: $('#joinUrl'),
   btnCopy: $('#btnCopy'),
@@ -219,18 +223,13 @@ async function start () {
     state.room = room
 
     const override = el.publicUrl.value.trim().replace(/\/+$/, '')
-    let base = override || config.publicBaseUrl || ''
-    let hint = ''
-    if (!base) {
-      const lan = (config.lanUrls || [])[0]
-      if (lan) {
-        base = lan
-        hint = '当前使用局域网地址，仅限同一 Wi-Fi。跨网络请填写隧道域名。'
-      }
-    }
-    state.joinUrl = base ? `${base}/?c=${room.code}` : ''
+    const lanBase = (config.lanUrls || [])[0] || ''
+    const wanBase = override || config.publicBaseUrl || ''
+    const lanUrl = lanBase ? `${lanBase}/?c=${room.code}` : ''
+    const wanUrl = wanBase ? `${wanBase}/?c=${room.code}` : ''
 
-    renderShareCard(room.code, state.joinUrl, hint || (base ? '' : '未设置隧道域名，请手动把配对码告诉手机端。'))
+    state.joinUrl = lanUrl || wanUrl
+    renderShareCard(room.code, { lanUrl, wanUrl })
 
     state.wanted = true
     openWs()
@@ -259,25 +258,33 @@ async function start () {
   }
 }
 
-function renderShareCard (code, joinUrl, hint) {
+function fillQr (imgEl, urlEl, url) {
+  if (!url) {
+    imgEl.classList.add('hidden')
+    imgEl.removeAttribute('src')
+    urlEl.textContent = ''
+    return
+  }
+  urlEl.textContent = url
+  window.pclink.makeQr(url).then((dataUrl) => {
+    imgEl.src = dataUrl
+    imgEl.classList.remove('hidden')
+  }).catch(() => {})
+}
+
+function renderShareCard (code, { lanUrl, wanUrl }) {
   el.roomCode.textContent = code
-  el.joinUrl.textContent = joinUrl || ''
+  fillQr(el.qrImg, el.joinUrl, lanUrl)
+  fillQr(el.qrImgWan, el.joinUrlWan, wanUrl)
+  el.lanBlock.classList.toggle('hidden', !lanUrl)
+  el.wanBlock.classList.toggle('hidden', !wanUrl)
 
-  if (hint) el.qrHint.textContent = hint
-
-  if (joinUrl) {
-    window.pclink.makeQr(joinUrl).then((dataUrl) => {
-      el.qrImg.src = dataUrl
-      el.qrImg.classList.remove('hidden')
-      el.qrHint.classList.add('hidden')
-    }).catch(() => {
-      el.qrHint.textContent = '二维码生成失败，请直接输入配对码。'
-      el.qrHint.classList.remove('hidden')
-    })
+  if (lanUrl || wanUrl) {
+    el.qrHint.classList.add('hidden')
+    el.qrHint.textContent = ''
   } else {
-    el.qrImg.classList.add('hidden')
-    el.qrHint.textContent = hint || '填入隧道域名后可生成二维码'
     el.qrHint.classList.remove('hidden')
+    el.qrHint.textContent = '未获取到可用地址，请确认服务在运行或填写隧道域名'
   }
 }
 
@@ -880,8 +887,13 @@ function stopAll () {
   setBadge('等待手机', 'wait')
   el.roomCode.textContent = '------'
   el.joinUrl.textContent = ''
+  el.joinUrlWan.textContent = ''
   el.qrImg.classList.add('hidden')
   el.qrImg.removeAttribute('src')
+  el.qrImgWan.classList.add('hidden')
+  el.qrImgWan.removeAttribute('src')
+  el.lanBlock.classList.remove('hidden')
+  el.wanBlock.classList.remove('hidden')
   el.qrHint.classList.remove('hidden')
   el.qrHint.textContent = '填入隧道域名后可生成二维码'
   el.iceHint.textContent = ''

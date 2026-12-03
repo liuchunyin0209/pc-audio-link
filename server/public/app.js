@@ -417,6 +417,14 @@ function teardownPeer () {
 }
 
 // ---------- 隧道中继播放（P2P 打不通时，音频经信令隧道转发） ----------
+// 判断当前页面是否通过局域网地址访问（localhost / 内网 IP）
+function isPrivateHost () {
+  const h = location.hostname
+  return h === 'localhost' || h === '127.0.0.1' || h === '[::1]' ||
+    /^10\./.test(h) || /^192\.168\./.test(h) ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(h)
+}
+
 function ensureRelayCtx () {
   if (!state.relay.ctx || state.relay.ctx.state === 'closed') {
     state.relay.ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000 })
@@ -491,8 +499,13 @@ function startRelayPlayback (format = {}) {
       try { navigator.mediaSession.playbackState = 'playing' } catch { /* ignore */ }
     }
     setStreamState('正在播放电脑声音', isPcm
-      ? `无损模式（PCM ${(format.sampleRate || 48000) / 1000}kHz）`
+      ? (isPrivateHost()
+          ? `无损模式（PCM ${(format.sampleRate || 48000) / 1000}kHz）`
+          : `无损模式 · 经公网隧道，可能卡顿`)
       : (state.lowLatency ? '中继模式 · 低延迟' : '中继模式（P2P 未打通，音频经隧道转发）'))
+    if (isPcm && !isPrivateHost()) {
+      toast('无损经公网隧道延迟高、易卡顿，同一 Wi-Fi 请扫左侧局域网二维码', 5000)
+    }
     setOrb('live')
     setNet('已连接', 'online')
     startRelayStats()

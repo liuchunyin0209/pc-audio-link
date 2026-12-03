@@ -58,12 +58,20 @@
         <button id="btnCopy" class="btn ghost small">复制链接</button>
       </div>
       <div class="code" id="roomCode">------</div>
-      <div class="qr-wrap">
-        <img id="qrImg" alt="配对二维码" class="hidden">
-        <p class="hint" id="qrHint">填入隧道域名后可生成二维码</p>
+      <div class="qr-grid">
+        <div class="qr-item" id="lanBlock">
+          <div class="qr-label">同一 Wi-Fi（推荐 · 可无损）</div>
+          <img id="qrImg" alt="局域网配对二维码" class="hidden">
+          <p class="join-url" id="joinUrl"></p>
+        </div>
+        <div class="qr-item" id="wanBlock">
+          <div class="qr-label">外网 / 4G（走隧道中继）</div>
+          <img id="qrImgWan" alt="外网配对二维码" class="hidden">
+          <p class="join-url" id="joinUrlWan"></p>
+        </div>
       </div>
-      <p class="join-url" id="joinUrl"></p>
-      <p class="hint">手机扫码，或打开上面的链接后输入配对码。配对码 12 小时内有效。</p>
+      <p class="hint" id="qrHint">填入隧道域名后可生成二维码</p>
+      <p class="hint">手机在家连 Wi-Fi 时扫左侧（速度最快、支持无损）；在外面用流量时扫右侧。</p>
     </section>
 
     <!-- 3. 运行状态 -->
