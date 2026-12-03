@@ -73,7 +73,7 @@ dist\PC Audio Link-win32-x64\PCAudioLink.exe
 ### 方式 B：源码运行（需要 Node 18+，Windows 10/11）
 
 ```powershell
-git clone <仓库地址>.git
+git clone https://github.com/liuchunyin0209/pc-audio-link.git
 cd pc-audio-link
 .\start.cmd
 ```

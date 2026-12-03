@@ -9,3 +9,7 @@ Thumbs.db
 # 打包用的二进制与生成物，不入库
 tools/*.exe
 desktop/assets/icon.ico
+
+# 本地发布用（SSH 私钥 / 登录日志）
+.git-ssh/
+.gh-login.log
