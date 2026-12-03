@@ -10,6 +10,7 @@ import android.content.Intent;
 import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
 import android.media.AudioManager;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
@@ -24,6 +25,7 @@ public class MediaPlaybackService extends Service {
     private static final int NOTIFY_ID = 1001;
 
     private PowerManager.WakeLock wakeLock;
+    private WifiManager.WifiLock wifiLock;
     private AudioManager audioManager;
     private AudioFocusRequest focusRequest;
 
@@ -35,6 +37,14 @@ public class MediaPlaybackService extends Service {
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PCAudioLink:Playback");
         wakeLock.setReferenceCounted(false);
         wakeLock.acquire();
+
+        // 息屏后 Wi-Fi 进入省电会断流：持有高性能 Wi-Fi 锁
+        try {
+            WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+            wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "PCAudioLink:Wifi");
+            wifiLock.setReferenceCounted(false);
+            wifiLock.acquire();
+        } catch (Exception ignored) { }
 
         audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         requestAudioFocus();
@@ -97,6 +107,9 @@ public class MediaPlaybackService extends Service {
     public void onDestroy() {
         try {
             if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+        } catch (Exception ignored) { }
+        try {
+            if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
         } catch (Exception ignored) { }
         try {
             if (audioManager != null) {
