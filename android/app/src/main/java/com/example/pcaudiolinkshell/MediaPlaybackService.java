@@ -105,6 +105,7 @@ public class MediaPlaybackService extends Service {
 
     @Override
     public void onDestroy() {
+        try { PcmPlayer.get().stop(); } catch (Exception ignored) { }
         try {
             if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
         } catch (Exception ignored) { }

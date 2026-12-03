@@ -31,7 +31,10 @@ html, body {
 .app {
   max-width: 560px;
   margin: 0 auto;
-  padding: calc(14px + env(safe-area-inset-top)) 18px calc(28px + env(safe-area-inset-bottom));
+  padding-top: calc(14px + var(--safe-top, env(safe-area-inset-top, 0px)));
+  padding-right: 18px;
+  padding-bottom: calc(28px + var(--safe-bottom, env(safe-area-inset-bottom, 0px)));
+  padding-left: 18px;
   display: flex;
   flex-direction: column;
   gap: 16px;

@@ -160,8 +160,16 @@ public class MainActivity extends Activity {
         s.setLoadWithOverviewMode(true);
         s.setUseWideViewPort(true);
 
-        webView.setWebViewClient(new WebViewClient());
+        webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                super.onPageFinished(view, url);
+                injectSafeArea(view);
+            }
+        });
         webView.setWebChromeClient(new WebChromeClient());
+        // 无损 PCM 原生播放桥（AudioTrack），绕开 WebView 音频重采样/路由问题
+        webView.addJavascriptInterface(new PcmBridge(), "PCLinkNative");
 
         // 长按修改地址
         webView.setOnLongClickListener(v -> {
@@ -237,9 +245,36 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         if (isFinishing()) {
+            try { PcmPlayer.get().stop(); } catch (Exception ignored) { }
             stopService(new Intent(this, MediaPlaybackService.class));
         }
         super.onDestroy();
+    }
+
+    /** 把状态栏/导航栏内边距以 CSS 变量注入页面，修正 WebView 顶栏被遮挡 */
+    private void injectSafeArea(WebView view) {
+        try {
+            WindowInsets insets = view.getRootWindowInsets();
+            float density = getResources().getDisplayMetrics().density;
+            int top = 0;
+            int bottom = 0;
+            if (insets != null) {
+                if (Build.VERSION.SDK_INT >= 30) {
+                    android.graphics.Insets in = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                    top = in.top;
+                    bottom = in.bottom;
+                } else {
+                    top = insets.getSystemWindowInsetTop();
+                    bottom = insets.getSystemWindowInsetBottom();
+                }
+            }
+            int topCss = Math.round(top / density);
+            int bottomCss = Math.round(bottom / density);
+            view.evaluateJavascript(
+                "document.documentElement.style.setProperty('--safe-top','" + topCss + "px');" +
+                "document.documentElement.style.setProperty('--safe-bottom','" + bottomCss + "px');",
+                null);
+        } catch (Exception ignored) { }
     }
 
     private int dp(int v) {

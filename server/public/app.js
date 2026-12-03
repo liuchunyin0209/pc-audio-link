@@ -140,6 +140,9 @@ function playTestTone () {
 function applyVolume (value) {
   const v = Math.min(1, Math.max(0, value))
   el.audio.volume = v
+  if (state.relay && state.relay.native) {
+    try { window.PCLinkNative && window.PCLinkNative.setVolume(v) } catch { /* ignore */ }
+  }
   el.volume.value = String(Math.round(v * 100))
   el.volLabel.textContent = Math.round(v * 100) + '%'
   el.btnMute.textContent = v === 0 ? '取消静音' : '静音'
@@ -450,6 +453,11 @@ function teardownPeer () {
 }
 
 // ---------- 隧道中继播放（P2P 打不通时，音频经信令隧道转发） ----------
+// App 原生 AudioTrack 桥（存在则 PCM 不经 WebView 音频，采样率/路由更可控）
+const HAS_NATIVE_PCM = (() => {
+  try { return !!(window.PCLinkNative && window.PCLinkNative.isAvailable()) } catch { return false }
+})()
+
 // 判断当前页面是否通过局域网地址访问（localhost / 内网 IP）
 function isPrivateHost () {
   const h = location.hostname
@@ -470,6 +478,28 @@ function ensureRelayCtx () {
 
 /** 初始化 PCM 播放沉（WS 中继与 DataChannel 共用），via='dc' 表示为 P2P 直传 */
 function initPcmSink (format, via) {
+  const rate = format.sampleRate || 48000
+  const chn = Math.min(2, format.channels || 2)
+
+  // 优先走 App 原生 AudioTrack：48kHz/16bit/立体声，USAGE_MEDIA
+  if (HAS_NATIVE_PCM) {
+    try {
+      window.PCLinkNative.startPcm(rate, chn)
+      window.PCLinkNative.setVolume(Number(el.volume.value) / 100 || 1)
+    } catch { /* ignore */ }
+    state.relay = {
+      active: true, decoder: null, codec: 'pcm', pcm: { sampleRate: rate, channels: chn },
+      ctx: null, gain: null, nextTime: 0, bytes: 0, frames: 0, prevBytes: 0, prevTs: 0, ts: 0,
+      extraBuffer: 0, underruns: 0, lastUnderrunAt: 0, via: via || 'ws', native: true,
+      started: true, loggedFirst: true, loggedUnderruns: 0
+    }
+    el.audio.srcObject = null
+    setNet('已连接', 'online')
+    startRelayStats()
+    console.log('[pcm] native AudioTrack mode, rate=', rate)
+    return
+  }
+
   ensureRelayCtx()
   const ctx = state.relay.ctx
   const gain = ctx.createGain()
@@ -607,6 +637,9 @@ function startRelayPlayback (format = {}) {
 function stopRelayPlayback () {
   const r = state.relay
   if (!r) return
+  if (r.native) {
+    try { window.PCLinkNative && window.PCLinkNative.stopPcm() } catch { /* ignore */ }
+  }
   if (r.decoder) {
     try { if (r.decoder.state !== 'closed') r.decoder.close() } catch { /* ignore */ }
   }
@@ -653,6 +686,19 @@ function handleRelayFrame (buf) {
 function schedulePcmFrame (buf) {
   const r = state.relay
   try {
+    // 原生 AudioTrack：直接把 int16 字节以 base64 交给 Java 播放
+    if (r.native) {
+      const bytes = new Uint8Array(buf)
+      let bin = ''
+      const CHUNK = 0x8000
+      for (let i = 0; i < bytes.length; i += CHUNK) {
+        bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK))
+      }
+      try { window.PCLinkNative.postPcm(btoa(bin)) } catch { /* ignore */ }
+      r.frames += 1
+      return
+    }
+
     const ctx = r.ctx
     const pcm = r.pcm
     if (!r.active || !ctx || !pcm) return
@@ -759,8 +805,14 @@ function startRelayStats () {
     r.prevTs = now
     el.stLoss.textContent = 'TCP'
     el.stJitter.textContent = '—'
-    const bufMs = r.nextTime && r.ctx ? Math.max(0, Math.round((r.nextTime - r.ctx.currentTime) * 1000)) : 0
-    el.stBuffer.textContent = bufMs ? bufMs + ' ms' : '—'
+    if (r.native) {
+      let q = 0
+      try { q = window.PCLinkNative.queuedMs() } catch { /* ignore */ }
+      el.stBuffer.textContent = (q > 0 ? q + ' ms' : '—')
+    } else {
+      const bufMs = r.nextTime && r.ctx ? Math.max(0, Math.round((r.nextTime - r.ctx.currentTime) * 1000)) : 0
+      el.stBuffer.textContent = bufMs ? bufMs + ' ms' : '—'
+    }
     el.stRoute.textContent = state.relay.via === 'dc'
       ? 'P2P · 无损'
       : (r.lossless ? '无损 PCM' : '中继隧道')
