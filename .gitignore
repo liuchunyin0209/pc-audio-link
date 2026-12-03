@@ -16,3 +16,6 @@ desktop/assets/icon.ico
 
 # 构建产物
 *.apk
+
+# 本地截图/调试产物
+screenshots/

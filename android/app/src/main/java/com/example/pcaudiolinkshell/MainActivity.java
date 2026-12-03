@@ -10,7 +10,9 @@ import android.os.Build;
 import android.os.Bundle;
 import android.text.InputType;
 import android.view.Gravity;
+import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowInsets;
 import android.webkit.WebChromeClient;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
@@ -20,6 +22,9 @@ import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
+
+import com.google.zxing.integration.android.IntentIntegrator;
+import com.google.zxing.integration.android.IntentResult;
 
 /**
  * PC Audio Link 原生壳：
@@ -43,6 +48,9 @@ public class MainActivity extends Activity {
             checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1);
         }
+
+        // 方便用 PC Chrome chrome://inspect 调试 WebView 页面
+        WebView.setWebContentsDebuggingEnabled(true);
 
         String url = prefs().getString(KEY_URL, "");
         if (url == null || url.trim().isEmpty()) {
@@ -102,7 +110,43 @@ public class MainActivity extends Activity {
         });
         root.addView(connect, lp(0, 0));
 
+        Button scan = new Button(this);
+        scan.setText("扫码连接");
+        scan.setOnClickListener(v -> startScan());
+        root.addView(scan, lp(0, 0));
+
         setContentView(root);
+        applySystemBarInsets(root);
+
+        // 避免进入页面就自动弹键盘：默认聚焦到根布局，点输入框才弹
+        root.setFocusableInTouchMode(true);
+        root.requestFocus();
+    }
+
+    /** 拉起扫码页（ZXing），扫码结果在 onActivityResult 里处理 */
+    private void startScan() {
+        IntentIntegrator integrator = new IntentIntegrator(this);
+        integrator.setDesiredBarcodeFormats(IntentIntegrator.QR_CODE);
+        integrator.setPrompt("将电脑端的二维码放入框内");
+        integrator.setBeepEnabled(false);
+        integrator.setOrientationLocked(false);
+        integrator.initiateScan();
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        IntentResult result = IntentIntegrator.parseActivityResult(requestCode, resultCode, data);
+        if (result != null && result.getContents() != null) {
+            String url = result.getContents().trim();
+            if (url.startsWith("http://") || url.startsWith("https://")) {
+                prefs().edit().putString(KEY_URL, url).apply();
+                loadPlayer(url);
+            } else {
+                Toast.makeText(this, "二维码内容不是有效地址", Toast.LENGTH_SHORT).show();
+            }
+            return;
+        }
+        super.onActivityResult(requestCode, resultCode, data);
     }
 
     /** 加载 PWA 页面 */
@@ -126,6 +170,7 @@ public class MainActivity extends Activity {
         });
 
         setContentView(webView);
+        applySystemBarInsets(webView);
         webView.loadUrl(url);
 
         // 前台服务保活（息屏不断）
@@ -157,6 +202,7 @@ public class MainActivity extends Activity {
                 if (webView != null) webView.loadUrl(text);
             })
             .setNegativeButton("取消", null)
+            .setNeutralButton("扫码", (d, w) -> startScan())
             .show();
     }
 
@@ -187,6 +233,31 @@ public class MainActivity extends Activity {
 
     private int dp(int v) {
         return Math.round(getResources().getDisplayMetrics().density * v);
+    }
+
+    /** Android 15+ 强制 edge-to-edge，给内容加系统栏与输入法内边距，避免被状态栏/导航栏遮挡 */
+    private void applySystemBarInsets(View view) {
+        view.setOnApplyWindowInsetsListener((v, insets) -> {
+            int l;
+            int t;
+            int r;
+            int b;
+            if (Build.VERSION.SDK_INT >= 30) {
+                android.graphics.Insets in = insets.getInsets(
+                    WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout() | WindowInsets.Type.ime());
+                l = in.left;
+                t = in.top;
+                r = in.right;
+                b = in.bottom;
+            } else {
+                l = insets.getSystemWindowInsetLeft();
+                t = insets.getSystemWindowInsetTop();
+                r = insets.getSystemWindowInsetRight();
+                b = insets.getSystemWindowInsetBottom();
+            }
+            v.setPadding(l, t, r, b);
+            return insets;
+        });
     }
 
     private LinearLayout.LayoutParams lp(int l, int b) {

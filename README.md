@@ -181,6 +181,29 @@ npm.cmd run tunnel
 - **真正的瓶颈通常在蓝牙**：A2DP 的 SBC/AAC 编码会二次有损压缩（SBC ≈ 229~328 kbps）；即使链路无损，耳机支持的编码也决定了最终听感。要追求高保真，优先用支持 LDAC / aptX Adaptive 的耳机。
 - 实测：同一局域网 P2P 模式下，测试音可稳定跑到 260–320 kbps；无损 PCM 模式实测 ≈1534 kbps。
 
+## 安卓原生壳（可选，解决息屏停播）
+
+`android/` 是一个极简原生壳，用于替代浏览器/微信内置浏览器：
+
+- **WebView** 加载同一套 PWA 页面（配对码、无损、Opus、统计全部复用）
+- **前台服务 + 部分唤醒锁 + 音频焦点**：锁屏后不被系统回收，通知栏常驻「正在播放电脑声音」
+- **扫码连接**：首页点「扫码连接」直接扫桌面端二维码，自动填入地址（含配对码）并加载
+- 长按屏幕可修改电脑地址；返回键退出前确认
+- 无 Google 服务依赖（ZXing 扫码），国产机型可用
+
+构建（需 Android Studio / SDK）：
+
+```powershell
+cd android
+$env:JAVA_HOME='C:\Program Files\Android\Android Studio\jbr'
+.\gradlew.bat :app:assembleDebug
+# 产物: app\build\outputs\apk\debug\app-debug.apk
+adb install -r app\build\outputs\apk\debug\app-debug.apk
+```
+
+> 模拟器里访问电脑的地址用 `http://10.0.2.2:7801`；真机用局域网 IP 或隧道域名。
+> `android/gradle.properties` 里的代理配置（127.0.0.1:10808）为本机环境，换机器请删除或修改。
+
 ## 桌面端打包（exe）
 
 ```powershell
