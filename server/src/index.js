@@ -269,6 +269,9 @@ function handleHello (ws, msg) {
 }
 
 wss.on('connection', (ws, req) => {
+  // 关掉 Nagle，避免小包攒批导致音频突发/卡顿
+  try { if (ws._socket) ws._socket.setNoDelay(true) } catch { /* ignore */ }
+
   ws.ip = String((req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket.remoteAddress || '')
   ws.isAlive = true
   ws.room = null

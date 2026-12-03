@@ -129,6 +129,8 @@ app.whenReady().then(async () => {
           codec: s.relay.codec,
           audio: !!audio.srcObject,
           paused: audio.paused,
+          underruns: s.relay.underruns,
+          extraBuffer: s.relay.extraBuffer,
           ll: s.lowLatency
         }
       }
@@ -152,7 +154,7 @@ app.whenReady().then(async () => {
 
     const desktopState = await desktopWin.webContents.executeJavaScript(`(async () => {
       const s = window.__pcdesktop
-      if (s.relay && s.relay.active) return { mode: 'relay', bytes: s.relay.bytes }
+      if (s.relay && s.relay.active) return { mode: 'relay', bytes: s.relay.bytes, messages: s.relay.messages, dropped: s.relay.dropped }
       if (!s.pc) return null
       const report = await s.pc.getStats()
       let outbound = null
@@ -172,6 +174,11 @@ app.whenReady().then(async () => {
     if (relayMode) {
       if (!phoneState.bytes) return fail('中继模式未收到音频数据')
       if (LOSSLESS && phoneState.codec !== 'pcm') return fail('无损模式未使用 PCM 帧: ' + phoneState.codec)
+      if (LOSSLESS) {
+        const avg = desktopState && desktopState.messages ? Math.round(desktopState.bytes / desktopState.messages) : 0
+        log('无损打包统计:', 'messages=' + (desktopState && desktopState.messages), 'avg=' + avg + 'B', 'dropped=' + (desktopState && desktopState.dropped))
+        if (avg && (avg < 4000 || avg > 14000)) return fail('PCM 合包大小异常: ' + avg + 'B')
+      }
       if (!LOSSLESS && phoneState.codec !== 'opus') return fail('Opus 中继模式帧类型异常: ' + phoneState.codec)
       // 锁屏/后台能继续播放的前提：音频必须通过 <audio> 元素输出
       if (!phoneState.audio) return fail('中继模式未接入媒体元素（锁屏会被挂起）')

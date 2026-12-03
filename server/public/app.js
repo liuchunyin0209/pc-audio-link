@@ -53,7 +53,7 @@ const state = {
   lastVolume: 1,
   lowLatency: false,
   // 隧道中继播放（P2P 打不通时由电脑端切换过来）
-  relay: { active: false, decoder: null, codec: 'opus', pcm: null, ctx: null, gain: null, nextTime: 0, bytes: 0, frames: 0, prevBytes: 0, prevTs: 0, ts: 0 }
+  relay: { active: false, decoder: null, codec: 'opus', pcm: null, ctx: null, gain: null, nextTime: 0, bytes: 0, frames: 0, prevBytes: 0, prevTs: 0, ts: 0, extraBuffer: 0, underruns: 0, lastUnderrunAt: 0 }
 }
 
 // ---------- 小工具 ----------
@@ -479,6 +479,9 @@ function startRelayPlayback (format = {}) {
     state.relay.frames = 0
     state.relay.prevBytes = 0
     state.relay.prevTs = 0
+    state.relay.extraBuffer = 0
+    state.relay.underruns = 0
+    state.relay.lastUnderrunAt = 0
     state.connectedAt = Date.now()
 
     el.audio.srcObject = relayDest.stream
@@ -516,7 +519,7 @@ function stopRelayPlayback () {
   if ('mediaSession' in navigator) {
     try { navigator.mediaSession.playbackState = 'none' } catch { /* ignore */ }
   }
-  state.relay = { active: false, decoder: null, codec: 'opus', pcm: null, ctx: null, gain: null, nextTime: 0, bytes: 0, frames: 0, prevBytes: 0, prevTs: 0, ts: 0 }
+  state.relay = { active: false, decoder: null, codec: 'opus', pcm: null, ctx: null, gain: null, nextTime: 0, bytes: 0, frames: 0, prevBytes: 0, prevTs: 0, ts: 0, extraBuffer: 0, underruns: 0, lastUnderrunAt: 0 }
 }
 
 function handleRelayFrame (buf) {
@@ -570,15 +573,26 @@ function schedulePcmFrame (buf) {
   }
 }
 
-// 统一的缓冲排程：欠载或积压时重对齐
+// 统一的缓冲排程：欠载自动加缓冲，稳定后缓慢回落
 function enqueueRelayBuffer (buffer) {
   const r = state.relay
   const ctx = r.ctx
   if (!ctx) return
 
   const now = ctx.currentTime
-  const { target, minAnchor, maxDrift } = relayTiming()
-  if (r.nextTime < now + minAnchor || r.nextTime > now + maxDrift) {
+  const base = relayTiming()
+  const extra = r.extraBuffer || 0
+  const target = base.target + extra
+  const maxDrift = base.maxDrift + extra
+
+  // nextTime 已过当前时间 = 缓冲区吃空（网络突发/卡顿），立即加缓冲
+  if (r.nextTime > 0 && r.nextTime < now) {
+    r.underruns = (r.underruns || 0) + 1
+    r.extraBuffer = Math.min(0.3, extra + 0.04)
+    r.lastUnderrunAt = performance.now()
+  }
+
+  if (r.nextTime < now + base.minAnchor || r.nextTime > now + maxDrift) {
     r.nextTime = now + target
   }
 
@@ -637,7 +651,12 @@ function startRelayStats () {
     el.stJitter.textContent = '—'
     const bufMs = r.nextTime && r.ctx ? Math.max(0, Math.round((r.nextTime - r.ctx.currentTime) * 1000)) : 0
     el.stBuffer.textContent = bufMs ? bufMs + ' ms' : '—'
-    el.stRoute.textContent = '中继隧道'
+    el.stRoute.textContent = r.lossless ? '无损 PCM' : '中继隧道'
+
+    // 稳定运行 8 秒后，把自适应缓冲缓慢回落（每次 10ms）
+    if (r.extraBuffer > 0 && performance.now() - (r.lastUnderrunAt || 0) > 8000) {
+      r.extraBuffer = Math.max(0, r.extraBuffer - 0.01)
+    }
     if (state.connectedAt) el.stUptime.textContent = formatDuration(Date.now() - state.connectedAt)
   }, 1000)
 }

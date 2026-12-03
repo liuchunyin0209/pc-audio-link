@@ -626,7 +626,22 @@ async function startRelay () {
       encoder.configure({ codec: 'opus', sampleRate: 48000, numberOfChannels: 2, bitrate: state.qualityKbps * 1000 })
     }
 
-    state.relay = { active: true, encoder, ctx, reader: null, bytes: 0, prevBytes: 0, prevTs: 0, lossless }
+    state.relay = {
+      active: true,
+      encoder,
+      ctx,
+      reader: null,
+      bytes: 0,
+      prevBytes: 0,
+      prevTs: 0,
+      lossless,
+      // PCM 打包状态：~40ms 合包，减少小包突发
+      pendingPcm: [],
+      pendingBytes: 0,
+      messages: 0,
+      dropped: 0,
+      flushTimer: null
+    }
     send({
       t: 'relay',
       action: 'start',
@@ -655,6 +670,10 @@ async function startRelay () {
       }
     })()
 
+    if (lossless) {
+      state.relay.flushTimer = setInterval(() => flushPcm(true), 60)
+    }
+
     setBadge(lossless ? '无损中继' : '中继中', 'live')
     el.liveHint.textContent = lossless
       ? '无损模式：PCM 48kHz/16bit 立体声经本机中继发送（仅建议局域网，约 1.5 Mbps）。'
@@ -667,12 +686,10 @@ async function startRelay () {
   }
 }
 
-// 无损：AudioData(f32 平面) → 交错 int16 裸 PCM，直接经 WebSocket 发给手机
+// 无损：AudioData(f32 平面) → 交错 int16 裸 PCM，按 ~40ms 打包后经 WebSocket 发送
 function sendPcmFrame (audioData) {
   const r = state.relay
-  if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return
-  // 积压保护：网络跟不上时丢帧而不是持续堆内存
-  if (state.ws.bufferedAmount > 1_500_000) return
+  if (!r.active || !r.lossless) return
 
   const frames = audioData.numberOfFrames
   if (!frames) return
@@ -689,18 +706,75 @@ function sendPcmFrame (audioData) {
     }
   }
 
-  r.bytes += out.byteLength
-  sendBinary(out.buffer)
+  r.pendingPcm.push(out)
+  r.pendingBytes += out.byteLength
+
+  // 40ms ≈ 7680 字节（48kHz/16bit/立体声）达到即发
+  if (r.pendingBytes >= 7680) flushPcm(false)
+}
+
+function flushPcm (force) {
+  const r = state.relay
+  if (!r.active || !r.lossless || r.pendingBytes === 0) return
+  if (!force && r.pendingBytes < 7680) return
+
+  if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+    r.pendingPcm = []
+    r.pendingBytes = 0
+    return
+  }
+
+  // 积压保护：网络跟不上时整体丢弃当前包，避免延迟越积越大
+  if (state.ws.bufferedAmount > 400_000) {
+    r.dropped += 1
+    r.pendingPcm = []
+    r.pendingBytes = 0
+    return
+  }
+
+  let merged
+  if (r.pendingPcm.length === 1) {
+    merged = r.pendingPcm[0]
+  } else {
+    merged = new Int16Array(r.pendingBytes / 2)
+    let offset = 0
+    for (const chunk of r.pendingPcm) {
+      merged.set(chunk, offset)
+      offset += chunk.length
+    }
+  }
+
+  r.bytes += merged.byteLength
+  r.messages += 1
+  sendBinary(merged.buffer)
+
+  r.pendingPcm = []
+  r.pendingBytes = 0
 }
 
 function stopRelay () {
   const r = state.relay
   if (!r || (!r.active && !r.encoder && !r.ctx)) return
   r.active = false
+  try { r.flushTimer && clearInterval(r.flushTimer) } catch { /* ignore */ }
   try { r.reader && r.reader.cancel() } catch { /* ignore */ }
   try { r.encoder && r.encoder.state !== 'closed' && r.encoder.close() } catch { /* ignore */ }
   try { r.ctx && r.ctx.state !== 'closed' && r.ctx.close() } catch { /* ignore */ }
-  state.relay = { active: false, encoder: null, ctx: null, reader: null, bytes: 0, prevBytes: 0, prevTs: 0, lossless: false }
+  state.relay = {
+    active: false,
+    encoder: null,
+    ctx: null,
+    reader: null,
+    bytes: 0,
+    prevBytes: 0,
+    prevTs: 0,
+    lossless: false,
+    pendingPcm: [],
+    pendingBytes: 0,
+    messages: 0,
+    dropped: 0,
+    flushTimer: null
+  }
 }
 
 function startRelayStats () {
