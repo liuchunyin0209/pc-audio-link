@@ -59,6 +59,8 @@ const state = {
   lossless: false,
   // 上一次手机在线时使用的传输模式，用于网络切换后快速恢复
   lastMode: '',
+  // 无损 P2P（DataChannel 直传 PCM）
+  pcm: { active: false, dc: null, ctx: null, reader: null, bytes: 0, prevBytes: 0, prevTs: 0, pending: [], pendingBytes: 0, messages: 0, dropped: 0, flushTimer: null },
   // 隧道中继（P2P 打洞失败时的兜底链路）
   relay: { active: false, encoder: null, ctx: null, reader: null, bytes: 0, prevBytes: 0, prevTs: 0 }
 }
@@ -346,6 +348,7 @@ function openWs () {
     setNet('信令已断', 'error')
     // 信令断了，中继音频也无法送达，先停掉，重连后会重新协商
     stopRelay()
+    stopPcm()
     if (state.retryTimer) return
     state.retryTimer = setTimeout(() => {
       state.retryTimer = null
@@ -449,6 +452,7 @@ async function loadIceServers () {
 
 function teardownPeer () {
   clearP2pTimer()
+  stopPcm()
   if (state.statsTimer) {
     clearInterval(state.statsTimer)
     state.statsTimer = null
@@ -486,8 +490,8 @@ function updateIceHint (extra = '') {
 async function startOffer (restartIce = false) {
   if (!state.stream) return
 
-  // 调试开关：E2E 测试时强制走隧道中继；无损 PCM 也无法走 WebRTC
-  if (window.__forceRelay || state.lossless) return startRelay()
+  // 调试开关：E2E 测试时强制走 WebSocket 中继
+  if (window.__forceRelay) return startRelay()
 
   // 中继已建立时不再重复建 P2P
   if (state.relay.active) return
@@ -511,8 +515,26 @@ async function startOffer (restartIce = false) {
   const isRestart = !!state.pc && restartIce
   state.pc = pc
 
-  for (const track of state.stream.getAudioTracks()) {
-    pc.addTrack(track, state.stream)
+  if (state.lossless) {
+    // 无损：不走音频轨，改用 DataChannel 直接传 PCM（仍为 P2P）
+    const dc = pc.createDataChannel('pcmpcm', { ordered: true })
+    dc.binaryType = 'arraybuffer'
+    dc.onopen = () => {
+      clearP2pTimer()
+      setBadge('无损 P2P', 'live')
+      el.liveHint.textContent = '无损模式：PCM 48kHz/16bit 经 P2P 数据通道发送。'
+      startPcmSender(dc)
+    }
+    dc.onclose = () => {
+      if (state.wanted && state.pcm.active) {
+        stopPcm()
+        startRelay()
+      }
+    }
+  } else {
+    for (const track of state.stream.getAudioTracks()) {
+      pc.addTrack(track, state.stream)
+    }
   }
 
   pc.onicecandidate = (ev) => {
@@ -532,9 +554,13 @@ async function startOffer (restartIce = false) {
     const s = pc.iceConnectionState
     if (s === 'completed' || s === 'connected') {
       clearP2pTimer()
-      setBadge('传输中', 'live')
-      el.liveHint.textContent = '手机正在播放电脑声音（P2P 直连）。'
-      updateIceHint('P2P 已连通')
+      if (state.lossless) {
+        el.liveHint.textContent = 'P2P 已连通，正在建立无损数据通道…'
+      } else {
+        setBadge('传输中', 'live')
+        el.liveHint.textContent = '手机正在播放电脑声音（P2P 直连）。'
+        updateIceHint('P2P 已连通')
+      }
     } else if (s === 'disconnected') {
       setBadge('连接抖动', 'wait')
     } else if (s === 'failed') {
@@ -566,15 +592,15 @@ async function startOffer (restartIce = false) {
     }
 
     send({ t: 'signal', data: { kind: 'offer', payload: pc.localDescription } })
-    startStats()
+    if (!state.lossless) startStats()
 
-    // 打洞宽限期：超时仍未连通则改用隧道中继
+    // 打洞宽限期：超时未连通则改用 WebSocket 中继
     // 如果上一轮就是中继（手机在蜂窝网），缩短尝试窗口，网络切换后恢复更快
     const grace = state.lastMode === 'relay' ? 2500 : 6000
     clearP2pTimer()
     state.p2pTimer = setTimeout(() => {
-      if (!state.pc || state.pc.connectionState !== 'connected') {
-        console.warn('[webrtc] P2P 超时未连通，切换隧道中继')
+      if (!state.pc || state.pc.connectionState !== 'connected' || (state.lossless && !state.pcm.active)) {
+        console.warn('[webrtc] P2P 超时未就绪，切换中继')
         startRelay()
       }
     }, grace)
@@ -693,13 +719,10 @@ async function startRelay () {
   }
 }
 
-// 无损：AudioData(f32 平面) → 交错 int16 裸 PCM，按 ~40ms 打包后经 WebSocket 发送
-function sendPcmFrame (audioData) {
-  const r = state.relay
-  if (!r.active || !r.lossless) return
-
+// 无损：AudioData(f32 平面) → 交错 int16 裸 PCM
+function audioDataToInt16 (audioData) {
   const frames = audioData.numberOfFrames
-  if (!frames) return
+  if (!frames) return null
   const channels = Math.min(2, audioData.numberOfChannels)
   const out = new Int16Array(frames * 2)
   const tmp = new Float32Array(frames)
@@ -712,11 +735,20 @@ function sendPcmFrame (audioData) {
       out[i * 2 + ch] = v < 0 ? v * 0x8000 : v * 0x7fff
     }
   }
+  return out
+}
+
+// 按 ~40ms 打包后经 WebSocket 发送（P2P 失败时的回退通道）
+function sendPcmFrame (audioData) {
+  const r = state.relay
+  if (!r.active || !r.lossless) return
+
+  const out = audioDataToInt16(audioData)
+  if (!out) return
 
   r.pendingPcm.push(out)
   r.pendingBytes += out.byteLength
 
-  // 40ms ≈ 7680 字节（48kHz/16bit/立体声）达到即发
   if (r.pendingBytes >= 7680) flushPcm(false)
 }
 
@@ -757,6 +789,134 @@ function flushPcm (force) {
 
   r.pendingPcm = []
   r.pendingBytes = 0
+}
+
+// ---------- 无损 P2P：DataChannel 直接传 PCM ----------
+async function startPcmSender (dc) {
+  if (state.pcm.active) return
+  try {
+    const ctx = new AudioContext({ sampleRate: 48000 })
+    await ctx.resume()
+    const source = ctx.createMediaStreamSource(state.stream)
+    const dest = ctx.createMediaStreamDestination()
+    dest.channelCount = 2
+    source.connect(dest)
+
+    state.pcm = {
+      active: true,
+      dc,
+      ctx,
+      reader: null,
+      bytes: 0,
+      prevBytes: 0,
+      prevTs: 0,
+      pending: [],
+      pendingBytes: 0,
+      messages: 0,
+      dropped: 0,
+      flushTimer: setInterval(() => flushPcmDc(true), 60)
+    }
+
+    const proc = new MediaStreamTrackProcessor({ track: dest.stream.getAudioTracks()[0] })
+    const reader = proc.readable.getReader()
+    state.pcm.reader = reader
+    ;(async () => {
+      while (state.pcm.active) {
+        let chunk
+        try {
+          chunk = await reader.read()
+        } catch {
+          break
+        }
+        if (chunk.done) break
+        try {
+          const out = audioDataToInt16(chunk.value)
+          if (out) {
+            state.pcm.pending.push(out)
+            state.pcm.pendingBytes += out.byteLength
+            if (state.pcm.pendingBytes >= 7680) flushPcmDc(false)
+          }
+        } catch { /* ignore */ }
+        try { chunk.value.close() } catch { /* ignore */ }
+      }
+    })()
+
+    startPcmStats()
+  } catch (err) {
+    console.error('[pcm] DataChannel 发送启动失败', err)
+    stopPcm()
+    startRelay()
+  }
+}
+
+function flushPcmDc (force) {
+  const s = state.pcm
+  if (!s.active || s.pendingBytes === 0) return
+  if (!force && s.pendingBytes < 7680) return
+
+  const dc = s.dc
+  if (!dc || dc.readyState !== 'open') {
+    s.pending = []
+    s.pendingBytes = 0
+    return
+  }
+  // 积压保护：SCTP 发送缓冲区过大时丢弃当前包
+  if (dc.bufferedAmount > 400_000) {
+    s.dropped += 1
+    s.pending = []
+    s.pendingBytes = 0
+    return
+  }
+
+  let merged
+  if (s.pending.length === 1) {
+    merged = s.pending[0]
+  } else {
+    merged = new Int16Array(s.pendingBytes / 2)
+    let offset = 0
+    for (const chunk of s.pending) {
+      merged.set(chunk, offset)
+      offset += chunk.length
+    }
+  }
+
+  try {
+    dc.send(merged.buffer)
+    s.bytes += merged.byteLength
+    s.messages += 1
+  } catch {
+    s.dropped += 1
+  }
+  s.pending = []
+  s.pendingBytes = 0
+}
+
+function stopPcm () {
+  const s = state.pcm
+  if (!s || (!s.active && !s.ctx)) return
+  s.active = false
+  try { s.flushTimer && clearInterval(s.flushTimer) } catch { /* ignore */ }
+  try { s.reader && s.reader.cancel() } catch { /* ignore */ }
+  try { s.ctx && s.ctx.state !== 'closed' && s.ctx.close() } catch { /* ignore */ }
+  state.pcm = { active: false, dc: null, ctx: null, reader: null, bytes: 0, prevBytes: 0, prevTs: 0, pending: [], pendingBytes: 0, messages: 0, dropped: 0, flushTimer: null }
+}
+
+function startPcmStats () {
+  if (state.statsTimer) clearInterval(state.statsTimer)
+  state.statsTimer = setInterval(() => {
+    const s = state.pcm
+    if (!s.active) return
+    const now = performance.now()
+    if (s.prevTs) {
+      const dt = (now - s.prevTs) / 1000
+      el.stBitrate.textContent = Math.round(((s.bytes - s.prevBytes) * 8) / dt / 1000) + ' kbps'
+    }
+    s.prevBytes = s.bytes
+    s.prevTs = now
+    el.stRtt.textContent = '—'
+    el.stLoss.textContent = 'SCTP'
+    el.stRoute.textContent = 'P2P · PCM（无损）'
+  }, 1000)
 }
 
 function stopRelay () {

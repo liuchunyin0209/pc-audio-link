@@ -54,7 +54,9 @@ const state = {
   lastVolume: 1,
   lowLatency: false,
   // 隧道中继播放（P2P 打不通时由电脑端切换过来）
-  relay: { active: false, decoder: null, codec: 'opus', pcm: null, ctx: null, gain: null, nextTime: 0, bytes: 0, frames: 0, prevBytes: 0, prevTs: 0, ts: 0, extraBuffer: 0, underruns: 0, lastUnderrunAt: 0 }
+  relay: { active: false, decoder: null, codec: 'opus', pcm: null, ctx: null, gain: null, nextTime: 0, bytes: 0, frames: 0, prevBytes: 0, prevTs: 0, ts: 0, extraBuffer: 0, underruns: 0, lastUnderrunAt: 0, via: 'ws' },
+  // 无损 P2P 数据通道
+  pcmCh: null
 }
 
 // ---------- 小工具 ----------
@@ -436,6 +438,7 @@ function teardownPeer () {
   state.prevBytes = 0
   state.prevTs = 0
   state.connectedAt = 0
+  state.pcmCh = null
   el.audio.srcObject = null
 }
 
@@ -458,6 +461,42 @@ function ensureRelayCtx () {
   return state.relay.ctx
 }
 
+/** 初始化 PCM 播放沉（WS 中继与 DataChannel 共用），via='dc' 表示为 P2P 直传 */
+function initPcmSink (format, via) {
+  ensureRelayCtx()
+  const ctx = state.relay.ctx
+  const gain = ctx.createGain()
+  gain.gain.value = 1
+  // 通过媒体元素出声，保留锁屏播放能力
+  const relayDest = ctx.createMediaStreamDestination()
+  gain.connect(relayDest)
+
+  state.relay.active = true
+  state.relay.decoder = null
+  state.relay.codec = 'pcm'
+  state.relay.via = via || 'ws'
+  state.relay.pcm = { sampleRate: format.sampleRate || 48000, channels: Math.min(2, format.channels || 2) }
+  state.relay.gain = gain
+  state.relay.nextTime = 0
+  state.relay.ts = 0
+  state.relay.bytes = 0
+  state.relay.frames = 0
+  state.relay.prevBytes = 0
+  state.relay.prevTs = 0
+  state.relay.extraBuffer = 0
+  state.relay.underruns = 0
+  state.relay.lastUnderrunAt = 0
+  state.connectedAt = Date.now()
+
+  el.audio.srcObject = relayDest.stream
+  el.audio.volume = Number(el.volume.value) / 100
+  tryPlay()
+  if ('mediaSession' in navigator) {
+    try { navigator.mediaSession.playbackState = 'playing' } catch { /* ignore */ }
+  }
+  startRelayStats()
+}
+
 function startRelayPlayback (format = {}) {
   teardownPeer()
   stopRelayPlayback()
@@ -467,6 +506,22 @@ function startRelayPlayback (format = {}) {
   if (!isPcm && (typeof window.AudioDecoder !== 'function' || typeof window.EncodedAudioChunk !== 'function')) {
     setStreamState('当前浏览器不支持中继解码', '请更新 Chrome / Edge 到最新版本')
     setOrb('')
+    return
+  }
+
+  // WebSocket 中继的 PCM（P2P 不可用时的回退）
+  if (isPcm) {
+    teardownPeer()
+    stopRelayPlayback()
+    initPcmSink(format, 'ws')
+    setStreamState('正在播放电脑声音', isPrivateHost()
+      ? `无损模式（PCM ${(format.sampleRate || 48000) / 1000}kHz）`
+      : '无损模式 · 经公网隧道，可能卡顿')
+    setOrb('live')
+    setNet('已连接', 'online')
+    if (!isPrivateHost()) {
+      toast('无损经公网隧道延迟高、易卡顿，同一 Wi-Fi 请扫左侧局域网二维码', 5000)
+    }
     return
   }
 
@@ -687,7 +742,9 @@ function startRelayStats () {
     el.stJitter.textContent = '—'
     const bufMs = r.nextTime && r.ctx ? Math.max(0, Math.round((r.nextTime - r.ctx.currentTime) * 1000)) : 0
     el.stBuffer.textContent = bufMs ? bufMs + ' ms' : '—'
-    el.stRoute.textContent = r.lossless ? '无损 PCM' : '中继隧道'
+    el.stRoute.textContent = state.relay.via === 'dc'
+      ? 'P2P · 无损'
+      : (r.lossless ? '无损 PCM' : '中继隧道')
 
     // 稳定运行 8 秒后，把自适应缓冲缓慢回落（每次 10ms）
     if (r.extraBuffer > 0 && performance.now() - (r.lastUnderrunAt || 0) > 8000) {
@@ -717,6 +774,24 @@ async function handleOffer (offer) {
     rtcpMuxPolicy: 'require'
   })
   state.pc = pc
+
+  // 无损 P2P：电脑端会建立 'pcmpcm' 数据通道直接发裸 PCM
+  pc.ondatachannel = (ev) => {
+    const ch = ev.channel
+    if (!ch || ch.label !== 'pcmpcm') return
+    ch.binaryType = 'arraybuffer'
+    initPcmSink({ sampleRate: 48000, channels: 2 }, 'dc')
+    ch.onmessage = (e) => {
+      if (e.data instanceof ArrayBuffer) {
+        state.relay.bytes += e.data.byteLength
+        schedulePcmFrame(e.data)
+      }
+    }
+    state.pcmCh = ch
+    setStreamState('正在播放电脑声音', '无损模式（P2P 直连）')
+    setOrb('live')
+    setNet('已连接', 'online')
+  }
 
   pc.ontrack = (ev) => {
     const stream = ev.streams && ev.streams[0] ? ev.streams[0] : new MediaStream([ev.track])

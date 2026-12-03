@@ -127,6 +127,7 @@ app.whenReady().then(async () => {
           bytes: s.relay.bytes,
           ctx: s.relay.ctx ? s.relay.ctx.state : null,
           codec: s.relay.codec,
+          pcmChannel: !!s.pcmCh,
           audio: !!audio.srcObject,
           paused: audio.paused,
           underruns: s.relay.underruns,
@@ -155,6 +156,7 @@ app.whenReady().then(async () => {
     const desktopState = await desktopWin.webContents.executeJavaScript(`(async () => {
       const s = window.__pcdesktop
       if (s.relay && s.relay.active) return { mode: 'relay', bytes: s.relay.bytes, messages: s.relay.messages, dropped: s.relay.dropped }
+      if (s.pcm && s.pcm.active) return { mode: 'pcm-dc', bytes: s.pcm.bytes, messages: s.pcm.messages, dropped: s.pcm.dropped }
       if (!s.pc) return null
       const report = await s.pc.getStats()
       let outbound = null
@@ -174,6 +176,8 @@ app.whenReady().then(async () => {
     if (relayMode) {
       if (!phoneState.bytes) return fail('中继模式未收到音频数据')
       if (LOSSLESS && phoneState.codec !== 'pcm') return fail('无损模式未使用 PCM 帧: ' + phoneState.codec)
+      if (LOSSLESS && !FORCE_RELAY && !phoneState.pcmChannel) return fail('无损 P2P 未建立数据通道')
+      if (LOSSLESS && !FORCE_RELAY && (!desktopState || desktopState.mode !== 'pcm-dc')) return fail('桌面端未走 DataChannel: ' + (desktopState && desktopState.mode))
       if (LOSSLESS) {
         const avg = desktopState && desktopState.messages ? Math.round(desktopState.bytes / desktopState.messages) : 0
         log('无损打包统计:', 'messages=' + (desktopState && desktopState.messages), 'avg=' + avg + 'B', 'dropped=' + (desktopState && desktopState.dropped))
