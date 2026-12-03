@@ -14,6 +14,7 @@ const el = {
   serverUrl: $('#serverUrl'),
   publicUrl: $('#publicUrl'),
   quality: $('#quality'),
+  qualityHint: $('#qualityHint'),
   btnStart: $('#btnStart'),
   setupHint: $('#setupHint'),
   roomCode: $('#roomCode'),
@@ -51,6 +52,7 @@ const state = {
   prevTs: 0,
   candidates: [],
   qualityKbps: 320,
+  lossless: false,
   // 上一次手机在线时使用的传输模式，用于网络切换后快速恢复
   lastMode: '',
   // 隧道中继（P2P 打洞失败时的兜底链路）
@@ -477,8 +479,8 @@ function updateIceHint (extra = '') {
 async function startOffer (restartIce = false) {
   if (!state.stream) return
 
-  // 调试开关：E2E 测试时强制走隧道中继
-  if (window.__forceRelay) return startRelay()
+  // 调试开关：E2E 测试时强制走隧道中继；无损 PCM 也无法走 WebRTC
+  if (window.__forceRelay || state.lossless) return startRelay()
 
   // 中继已建立时不再重复建 P2P
   if (state.relay.active) return
@@ -597,7 +599,7 @@ async function startRelay () {
   updateIceHint('打洞失败（多为对称 NAT / 禁 UDP）')
 
   try {
-    // 统一重采样为 48kHz 立体声，交给 Opus 编码器
+    // 统一重采样为 48kHz 立体声
     const ctx = new AudioContext({ sampleRate: 48000 })
     await ctx.resume()
     const source = ctx.createMediaStreamSource(state.stream)
@@ -605,7 +607,8 @@ async function startRelay () {
     dest.channelCount = 2
     source.connect(dest)
 
-    const encoder = new AudioEncoder({
+    const lossless = state.lossless
+    const encoder = lossless ? null : new AudioEncoder({
       output: (chunk) => {
         const r = state.relay
         if (!r.active) return
@@ -619,10 +622,18 @@ async function startRelay () {
         el.liveHint.textContent = '中继编码失败：' + err.message
       }
     })
-    encoder.configure({ codec: 'opus', sampleRate: 48000, numberOfChannels: 2, bitrate: state.qualityKbps * 1000 })
+    if (encoder) {
+      encoder.configure({ codec: 'opus', sampleRate: 48000, numberOfChannels: 2, bitrate: state.qualityKbps * 1000 })
+    }
 
-    state.relay = { active: true, encoder, ctx, reader: null, bytes: 0, prevBytes: 0, prevTs: 0 }
-    send({ t: 'relay', action: 'start', format: { codec: 'opus', sampleRate: 48000, channels: 2 } })
+    state.relay = { active: true, encoder, ctx, reader: null, bytes: 0, prevBytes: 0, prevTs: 0, lossless }
+    send({
+      t: 'relay',
+      action: 'start',
+      format: lossless
+        ? { codec: 'pcm', sampleRate: 48000, channels: 2, bitDepth: 16 }
+        : { codec: 'opus', sampleRate: 48000, channels: 2 }
+    })
 
     const proc = new MediaStreamTrackProcessor({ track: dest.stream.getAudioTracks()[0] })
     const reader = proc.readable.getReader()
@@ -637,20 +648,49 @@ async function startRelay () {
         }
         if (chunk.done) break
         try {
-          if (encoder.state === 'configured') encoder.encode(chunk.value)
-        } catch { /* 编码器忙时跳过 */ }
+          if (lossless) sendPcmFrame(chunk.value)
+          else if (encoder.state === 'configured') encoder.encode(chunk.value)
+        } catch { /* 编码器忙或积压时跳过 */ }
         try { chunk.value.close() } catch { /* ignore */ }
       }
     })()
 
-    setBadge('中继中', 'live')
-    el.liveHint.textContent = '已切换到隧道中继模式（P2P 未打通，音频经信令隧道转发）。'
+    setBadge(lossless ? '无损中继' : '中继中', 'live')
+    el.liveHint.textContent = lossless
+      ? '无损模式：PCM 48kHz/16bit 立体声经本机中继发送（仅建议局域网，约 1.5 Mbps）。'
+      : '已切换到隧道中继模式（P2P 未打通，音频经信令隧道转发）。'
     startRelayStats()
   } catch (err) {
     console.error('[relay] 启动失败', err)
     el.liveHint.textContent = '中继模式启动失败：' + err.message
     stopRelay()
   }
+}
+
+// 无损：AudioData(f32 平面) → 交错 int16 裸 PCM，直接经 WebSocket 发给手机
+function sendPcmFrame (audioData) {
+  const r = state.relay
+  if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return
+  // 积压保护：网络跟不上时丢帧而不是持续堆内存
+  if (state.ws.bufferedAmount > 1_500_000) return
+
+  const frames = audioData.numberOfFrames
+  if (!frames) return
+  const channels = Math.min(2, audioData.numberOfChannels)
+  const out = new Int16Array(frames * 2)
+  const tmp = new Float32Array(frames)
+
+  for (let ch = 0; ch < 2; ch++) {
+    if (ch < channels) audioData.copyTo(tmp, { planeIndex: ch, format: 'f32-planar' })
+    else tmp.fill(0)
+    for (let i = 0; i < frames; i++) {
+      const v = Math.max(-1, Math.min(1, tmp[i]))
+      out[i * 2 + ch] = v < 0 ? v * 0x8000 : v * 0x7fff
+    }
+  }
+
+  r.bytes += out.byteLength
+  sendBinary(out.buffer)
 }
 
 function stopRelay () {
@@ -660,7 +700,7 @@ function stopRelay () {
   try { r.reader && r.reader.cancel() } catch { /* ignore */ }
   try { r.encoder && r.encoder.state !== 'closed' && r.encoder.close() } catch { /* ignore */ }
   try { r.ctx && r.ctx.state !== 'closed' && r.ctx.close() } catch { /* ignore */ }
-  state.relay = { active: false, encoder: null, ctx: null, reader: null, bytes: 0, prevBytes: 0, prevTs: 0 }
+  state.relay = { active: false, encoder: null, ctx: null, reader: null, bytes: 0, prevBytes: 0, prevTs: 0, lossless: false }
 }
 
 function startRelayStats () {
@@ -678,7 +718,7 @@ function startRelayStats () {
     r.prevTs = now
     el.stRtt.textContent = '—'
     el.stLoss.textContent = 'TCP'
-    el.stRoute.textContent = '中继隧道'
+    el.stRoute.textContent = r.lossless ? '无损 PCM' : '中继隧道'
   }, 1000)
 }
 
@@ -798,14 +838,24 @@ function init () {
   try {
     el.serverUrl.value = localStorage.getItem('pclink.serverUrl') || 'http://127.0.0.1:7801'
     el.publicUrl.value = localStorage.getItem('pclink.publicUrl') || ''
-    const q = Number(localStorage.getItem('pclink.quality') || '320')
-    state.qualityKbps = [160, 256, 320].includes(q) ? q : 320
-    el.quality.value = String(state.qualityKbps)
   } catch { /* ignore */ }
 
+  // 音质档位：160/256/320 kbps（Opus）或 lossless（PCM 48kHz/16bit）
+  function applyQuality (value) {
+    const v = ['160', '256', '320', 'lossless'].includes(String(value)) ? String(value) : '320'
+    state.lossless = v === 'lossless'
+    state.qualityKbps = state.lossless ? 320 : Number(v)
+    el.quality.value = v
+    el.qualityHint.textContent = state.lossless
+      ? '无损模式走本机中继，不走 WebRTC：请确保手机与电脑同一局域网；经隧道约 691 MB/小时。'
+      : ''
+  }
+  
+  applyQuality(localStorage.getItem('pclink.quality') || '320')
   el.quality.addEventListener('change', () => {
-    state.qualityKbps = Number(el.quality.value) || 320
-    try { localStorage.setItem('pclink.quality', String(state.qualityKbps)) } catch { /* ignore */ }
+    applyQuality(el.quality.value)
+    try { localStorage.setItem('pclink.quality', el.quality.value) } catch { /* ignore */ }
+    if (state.wanted) el.qualityHint.textContent += '（重新开始共享后生效）'
   })
 
   window.pclink.appInfo().then((info) => {

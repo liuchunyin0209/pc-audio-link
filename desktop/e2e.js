@@ -16,6 +16,7 @@ const QRCode = require('qrcode')
 const BASE = process.env.E2E_BASE || 'http://127.0.0.1:7801'
 const FORCE_RELAY = process.env.E2E_FORCE_RELAY === '1' || process.argv.includes('--relay')
 const LOW_LATENCY = process.env.E2E_LOW_LATENCY === '1' || process.argv.includes('--ll')
+const LOSSLESS = process.env.E2E_LOSSLESS === '1' || process.argv.includes('--lossless')
 const WAIT = (ms) => new Promise((r) => setTimeout(r, ms))
 
 function log (...args) { console.log('[e2e]', ...args) }
@@ -90,8 +91,9 @@ app.whenReady().then(async () => {
     await WAIT(600)
 
     log('点击「开始共享系统声音」')
-    // 统一用最高音质跑测试（320 kbps）
-    await desktopWin.webContents.executeJavaScript(`(() => { const q = document.querySelector('#quality'); q.value = '320'; q.dispatchEvent(new Event('change')); return q.value })()`)
+    // 音质档位：无损用 lossless，其余统一 320 kbps
+    const qualityValue = LOSSLESS ? 'lossless' : '320'
+    await desktopWin.webContents.executeJavaScript(`(() => { const q = document.querySelector('#quality'); q.value = '${qualityValue}'; q.dispatchEvent(new Event('change')); return q.value })()`)
     if (FORCE_RELAY) {
       await desktopWin.webContents.executeJavaScript('window.__forceRelay = true')
       log('已开启强制中继模式（--relay / E2E_FORCE_RELAY=1）')
@@ -124,6 +126,7 @@ app.whenReady().then(async () => {
           frames: s.relay.frames,
           bytes: s.relay.bytes,
           ctx: s.relay.ctx ? s.relay.ctx.state : null,
+          codec: s.relay.codec,
           audio: !!audio.srcObject,
           paused: audio.paused,
           ll: s.lowLatency
@@ -168,6 +171,8 @@ app.whenReady().then(async () => {
     if (LOW_LATENCY && phoneState && phoneState.ll !== true) return fail('低延迟模式未生效')
     if (relayMode) {
       if (!phoneState.bytes) return fail('中继模式未收到音频数据')
+      if (LOSSLESS && phoneState.codec !== 'pcm') return fail('无损模式未使用 PCM 帧: ' + phoneState.codec)
+      if (!LOSSLESS && phoneState.codec !== 'opus') return fail('Opus 中继模式帧类型异常: ' + phoneState.codec)
       // 锁屏/后台能继续播放的前提：音频必须通过 <audio> 元素输出
       if (!phoneState.audio) return fail('中继模式未接入媒体元素（锁屏会被挂起）')
       if (phoneState.paused) return fail('中继模式媒体元素处于暂停状态')
@@ -223,6 +228,7 @@ app.whenReady().then(async () => {
     await desktopWin.webContents.executeJavaScript(`(() => { try { window.__e2eTone.close() } catch (e) {} return 'tone stopped' })()`)
 
     if (!(media.kbps >= 8)) return fail('测试音期间码率过低，音频可能未真正传输: ' + media.kbps + ' kbps')
+    if (LOSSLESS && !(media.kbps >= 1000)) return fail('无损模式码率异常偏低（预期 ≈1500 kbps）: ' + media.kbps + ' kbps')
     if (media.mode === 'relay' && media.ctx !== 'running') return fail('中继模式音频上下文未运行: ' + media.ctx)
 
     log('PASS: 系统声音已从桌面端推流到手机端',

@@ -33,9 +33,10 @@
       <label class="field">
         <span>音质（Opus 码率）</span>
         <select id="quality">
-          <option value="160">标准 · 160 kbps</option>
-          <option value="256">高 · 256 kbps</option>
-          <option value="320" selected>极高 · 320 kbps（听歌推荐）</option>
+          <option value="160">标准 · Opus 160 kbps</option>
+          <option value="256">高 · Opus 256 kbps</option>
+          <option value="320" selected>极高 · Opus 320 kbps（听歌推荐）</option>
+          <option value="lossless">无损 · PCM 48kHz/16bit（仅建议局域网）</option>
         </select>
       </label>
       <p class="hint">
@@ -43,6 +44,7 @@
         <code>cloudflared tunnel --url http://localhost:7801</code>，
         再把生成的 https 域名填到上面，手机扫码即可连上。
       </p>
+      <p class="hint" id="qualityHint"></p>
       <div class="row gap">
         <button id="btnStart" class="btn primary">开始共享系统声音</button>
       </div>

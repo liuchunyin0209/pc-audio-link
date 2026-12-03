@@ -53,7 +53,7 @@ const state = {
   lastVolume: 1,
   lowLatency: false,
   // 隧道中继播放（P2P 打不通时由电脑端切换过来）
-  relay: { active: false, decoder: null, ctx: null, gain: null, nextTime: 0, bytes: 0, frames: 0, prevBytes: 0, prevTs: 0, ts: 0 }
+  relay: { active: false, decoder: null, codec: 'opus', pcm: null, ctx: null, gain: null, nextTime: 0, bytes: 0, frames: 0, prevBytes: 0, prevTs: 0, ts: 0 }
 }
 
 // ---------- 小工具 ----------
@@ -431,7 +431,9 @@ function startRelayPlayback (format = {}) {
   teardownPeer()
   stopRelayPlayback()
 
-  if (typeof window.AudioDecoder !== 'function' || typeof window.EncodedAudioChunk !== 'function') {
+  const isPcm = format.codec === 'pcm'
+
+  if (!isPcm && (typeof window.AudioDecoder !== 'function' || typeof window.EncodedAudioChunk !== 'function')) {
     setStreamState('当前浏览器不支持中继解码', '请更新 Chrome / Edge 到最新版本')
     setOrb('')
     return
@@ -448,21 +450,28 @@ function startRelayPlayback (format = {}) {
     const relayDest = ctx.createMediaStreamDestination()
     gain.connect(relayDest)
 
-    const decoder = new AudioDecoder({
-      output: (data) => scheduleRelayAudio(data),
-      error: (err) => {
-        console.error('[relay] 解码错误', err)
-        toast('中继解码失败：' + err.message)
-      }
-    })
-    decoder.configure({
-      codec: 'opus',
-      sampleRate: format.sampleRate || 48000,
-      numberOfChannels: format.channels || 2
-    })
+    let decoder = null
+    if (!isPcm) {
+      decoder = new AudioDecoder({
+        output: (data) => scheduleRelayAudio(data),
+        error: (err) => {
+          console.error('[relay] 解码错误', err)
+          toast('中继解码失败：' + err.message)
+        }
+      })
+      decoder.configure({
+        codec: 'opus',
+        sampleRate: format.sampleRate || 48000,
+        numberOfChannels: format.channels || 2
+      })
+    }
 
     state.relay.active = true
     state.relay.decoder = decoder
+    state.relay.codec = isPcm ? 'pcm' : 'opus'
+    state.relay.pcm = isPcm
+      ? { sampleRate: format.sampleRate || 48000, channels: Math.min(2, format.channels || 2) }
+      : null
     state.relay.gain = gain
     state.relay.nextTime = 0
     state.relay.ts = 0
@@ -478,7 +487,9 @@ function startRelayPlayback (format = {}) {
     if ('mediaSession' in navigator) {
       try { navigator.mediaSession.playbackState = 'playing' } catch { /* ignore */ }
     }
-    setStreamState('正在播放电脑声音', state.lowLatency ? '中继模式 · 低延迟' : '中继模式（P2P 未打通，音频经隧道转发）')
+    setStreamState('正在播放电脑声音', isPcm
+      ? `无损模式（PCM ${(format.sampleRate || 48000) / 1000}kHz）`
+      : (state.lowLatency ? '中继模式 · 低延迟' : '中继模式（P2P 未打通，音频经隧道转发）'))
     setOrb('live')
     setNet('已连接', 'online')
     startRelayStats()
@@ -505,13 +516,20 @@ function stopRelayPlayback () {
   if ('mediaSession' in navigator) {
     try { navigator.mediaSession.playbackState = 'none' } catch { /* ignore */ }
   }
-  state.relay = { active: false, decoder: null, ctx: null, gain: null, nextTime: 0, bytes: 0, frames: 0, prevBytes: 0, prevTs: 0, ts: 0 }
+  state.relay = { active: false, decoder: null, codec: 'opus', pcm: null, ctx: null, gain: null, nextTime: 0, bytes: 0, frames: 0, prevBytes: 0, prevTs: 0, ts: 0 }
 }
 
 function handleRelayFrame (buf) {
   const r = state.relay
-  if (!r.active || !r.decoder) return
+  if (!r.active) return
   r.bytes += buf.byteLength
+
+  if (r.codec === 'pcm') {
+    schedulePcmFrame(buf)
+    return
+  }
+
+  if (!r.decoder) return
   // Opus 帧间隔 20ms，时间戳仅作占位，实际播放节奏按解码后的帧长排
   r.ts += 20000
   if (r.decoder.state !== 'configured') return
@@ -524,6 +542,52 @@ function handleRelayFrame (buf) {
   } catch {
     // 解码队列拥堵时丢弃该帧
   }
+}
+
+// 无损 PCM：交织 int16 → AudioBuffer → 按缓冲节奏排程播放
+function schedulePcmFrame (buf) {
+  const r = state.relay
+  try {
+    const ctx = r.ctx
+    const pcm = r.pcm
+    if (!r.active || !ctx || !pcm) return
+
+    const channels = pcm.channels
+    const int16 = new Int16Array(buf)
+    const frames = Math.floor(int16.length / channels)
+    if (!frames) return
+
+    const buffer = ctx.createBuffer(channels, frames, pcm.sampleRate)
+    for (let ch = 0; ch < channels; ch++) {
+      const out = buffer.getChannelData(ch)
+      for (let i = 0; i < frames; i++) {
+        out[i] = int16[i * channels + ch] / 0x8000
+      }
+    }
+    enqueueRelayBuffer(buffer)
+  } catch (err) {
+    console.warn('[relay] PCM 调度失败', err)
+  }
+}
+
+// 统一的缓冲排程：欠载或积压时重对齐
+function enqueueRelayBuffer (buffer) {
+  const r = state.relay
+  const ctx = r.ctx
+  if (!ctx) return
+
+  const now = ctx.currentTime
+  const { target, minAnchor, maxDrift } = relayTiming()
+  if (r.nextTime < now + minAnchor || r.nextTime > now + maxDrift) {
+    r.nextTime = now + target
+  }
+
+  const src = ctx.createBufferSource()
+  src.buffer = buffer
+  src.connect(r.gain || ctx.destination)
+  src.start(r.nextTime)
+  r.nextTime += buffer.duration
+  r.frames += 1
 }
 
 function scheduleRelayAudio (data) {
@@ -545,19 +609,7 @@ function scheduleRelayAudio (data) {
       buffer.getChannelData(ch).set(plane)
     }
 
-    const now = ctx.currentTime
-    // 欠载或缓冲过多时重对齐，目标提前量由低延迟模式决定
-    const { target, minAnchor, maxDrift } = relayTiming()
-    if (r.nextTime < now + minAnchor || r.nextTime > now + maxDrift) {
-      r.nextTime = now + target
-    }
-
-    const src = ctx.createBufferSource()
-    src.buffer = buffer
-    src.connect(r.gain || ctx.destination)
-    src.start(r.nextTime)
-    r.nextTime += duration
-    r.frames += 1
+    enqueueRelayBuffer(buffer)
   } catch (err) {
     console.warn('[relay] 调度失败', err)
   } finally {
