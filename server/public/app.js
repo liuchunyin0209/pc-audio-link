@@ -18,6 +18,7 @@ const el = {
   btnDisconnect: $('#btnDisconnect'),
   streamState: $('#streamState'),
   subState: $('#subState'),
+  secureHint: $('#secureHint'),
   orb: $('#orb'),
   audio: $('#audio'),
   volume: $('#volume'),
@@ -208,8 +209,30 @@ el.lowLatency.addEventListener('change', () => {
   toast(state.lowLatency ? '已开启低延迟模式（约 50ms 缓冲）' : '已切换普通模式（约 120ms 缓冲）')
 })
 
+// 后台保活：息屏/切后台回来时尽量把播放拉起来
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible' && state.wanted) acquireWakeLock()
+  if (!state.wanted) return
+  if (document.visibilityState === 'visible') {
+    acquireWakeLock()
+    ensurePlaying()
+  }
+})
+window.addEventListener('pageshow', () => { if (state.wanted) ensurePlaying() })
+
+function ensurePlaying () {
+  if (!state.wanted) return
+  try {
+    if (el.audio.srcObject && el.audio.paused) tryPlay()
+    if (state.relay.ctx && state.relay.ctx.state === 'suspended') {
+      state.relay.ctx.resume().catch(() => {})
+    }
+  } catch { /* ignore */ }
+}
+
+// 系统可能因省电/后台策略暂停媒体元素，自动尝试恢复（不干扰用户主动断开）
+el.audio.addEventListener('pause', () => {
+  if (!state.wanted) return
+  setTimeout(ensurePlaying, 400)
 })
 
 // ---------- WebSocket 信令 ----------
@@ -896,6 +919,13 @@ function init () {
     state.lowLatency = isLL
   } catch { /* ignore */ }
   applyLowLatency()
+
+  // 局域网 http 不是安全上下文：Wake Lock / PWA 安装等能力受限，提前说明
+  if (!window.isSecureContext) {
+    el.secureHint.textContent = '当前是局域网 http 地址：屏幕常亮不可用，息屏后系统可能暂停音频。长时间听歌建议用 https 地址打开，或手动保持亮屏。'
+  } else {
+    el.secureHint.textContent = ''
+  }
 
   const params = new URLSearchParams(location.search)
   const code = params.get('c') || ''
