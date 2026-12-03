@@ -672,6 +672,8 @@ async function startRelay () {
       prevBytes: 0,
       prevTs: 0,
       lossless,
+      formatSent: false,
+      sampleRate: 48000,
       // PCM 打包状态：~40ms 合包，减少小包突发
       pendingPcm: [],
       pendingBytes: 0,
@@ -747,6 +749,14 @@ function sendPcmFrame (audioData) {
   const r = state.relay
   if (!r.active || !r.lossless) return
 
+  // 首帧上报真实采样率（WebSocket 回退通道）
+  if (!r.formatSent) {
+    r.formatSent = true
+    r.sampleRate = audioData.sampleRate
+    console.log('[pcm] WS 实际采样率:', audioData.sampleRate, '通道:', audioData.numberOfChannels)
+    send({ t: 'relay', action: 'format', format: { codec: 'pcm', sampleRate: audioData.sampleRate, channels: Math.min(2, audioData.numberOfChannels || 2) } })
+  }
+
   const out = audioDataToInt16(audioData)
   if (!out) return
 
@@ -818,6 +828,8 @@ async function startPcmSender (dc) {
       pendingBytes: 0,
       messages: 0,
       dropped: 0,
+      formatSent: false,
+      sampleRate: 48000,
       flushTimer: setInterval(() => flushPcmDc(true), 60)
     }
 
@@ -834,7 +846,17 @@ async function startPcmSender (dc) {
         }
         if (chunk.done) break
         try {
-          const out = audioDataToInt16(chunk.value)
+          const ad = chunk.value
+          // 首帧上报真实采样率，避免 44.1k/48k 错位导致变调与欠载
+          if (!state.pcm.formatSent) {
+            state.pcm.formatSent = true
+            state.pcm.sampleRate = ad.sampleRate
+            console.log('[pcm] DataChannel 实际采样率:', ad.sampleRate, '通道:', ad.numberOfChannels)
+            try {
+              dc.send(JSON.stringify({ type: 'format', sampleRate: ad.sampleRate, channels: Math.min(2, ad.numberOfChannels || 2) }))
+            } catch { /* ignore */ }
+          }
+          const out = audioDataToInt16(ad)
           if (out) {
             state.pcm.pending.push(out)
             state.pcm.pendingBytes += out.byteLength
@@ -902,7 +924,7 @@ function stopPcm () {
   try { s.flushTimer && clearInterval(s.flushTimer) } catch { /* ignore */ }
   try { s.reader && s.reader.cancel() } catch { /* ignore */ }
   try { s.ctx && s.ctx.state !== 'closed' && s.ctx.close() } catch { /* ignore */ }
-  state.pcm = { active: false, dc: null, ctx: null, reader: null, bytes: 0, prevBytes: 0, prevTs: 0, pending: [], pendingBytes: 0, messages: 0, dropped: 0, flushTimer: null }
+  state.pcm = { active: false, dc: null, ctx: null, reader: null, bytes: 0, prevBytes: 0, prevTs: 0, pending: [], pendingBytes: 0, messages: 0, dropped: 0, formatSent: false, sampleRate: 48000, flushTimer: null }
 }
 
 function startPcmStats () {
@@ -940,6 +962,8 @@ function stopRelay () {
     prevBytes: 0,
     prevTs: 0,
     lossless: false,
+    formatSent: false,
+    sampleRate: 48000,
     pendingPcm: [],
     pendingBytes: 0,
     messages: 0,

@@ -165,11 +165,12 @@ el.btnMute.addEventListener('click', () => {
 })
 
 // ---------- 低延迟参数 ----------
-// 普通模式：120ms 缓冲，抗抖动；低延迟模式：50ms 缓冲，卡顿风险更高
+// 普通模式：120ms 缓冲，抗抖动；低延迟模式：50ms 缓冲
+// PCM 无损：起始直接垫 280ms，避开蓝牙编码/路由切换与网络爬升期
 function relayTiming () {
-  return state.lowLatency
-    ? { target: 0.05, maxDrift: 0.3, minAnchor: 0.01 }
-    : { target: 0.12, maxDrift: 0.6, minAnchor: 0.01 }
+  if (state.lowLatency) return { target: 0.05, maxDrift: 0.3, minAnchor: 0.01 }
+  if (state.relay && state.relay.codec === 'pcm') return { target: 0.28, maxDrift: 0.8, minAnchor: 0.01 }
+  return { target: 0.12, maxDrift: 0.6, minAnchor: 0.01 }
 }
 
 function applyLowLatency () {
@@ -369,8 +370,14 @@ function handleMessage (msg) {
       break
 
     case 'relay':
-      // 电脑端决定走隧道中继
-      if (msg.action === 'start') startRelayPlayback(msg.format || {})
+      // 电脑端决定走中继；PCM 流会先发一条 format（真实采样率）
+      if (msg.action === 'start') {
+        startRelayPlayback(msg.format || {})
+      } else if (msg.action === 'format' && state.relay.active && state.relay.codec === 'pcm') {
+        const f = msg.format || {}
+        state.relay.pcm = { sampleRate: f.sampleRate || 48000, channels: Math.min(2, f.channels || 2) }
+        setStreamState('正在播放电脑声音', `无损模式（PCM ${(f.sampleRate || 48000) / 1000}kHz）`)
+      }
       break
 
     case 'signal':
@@ -486,11 +493,15 @@ function initPcmSink (format, via) {
   state.relay.extraBuffer = 0
   state.relay.underruns = 0
   state.relay.lastUnderrunAt = 0
+  state.relay.started = false
+  state.relay.loggedFirst = false
+  state.relay.loggedUnderruns = 0
   state.connectedAt = Date.now()
 
   el.audio.srcObject = relayDest.stream
   el.audio.volume = Number(el.volume.value) / 100
   tryPlay()
+  console.log('[pcm-sink] formatRate=', format.sampleRate || 48000, 'ctxRate=', ctx.sampleRate, 'via=', via || 'ws')
   if ('mediaSession' in navigator) {
     try { navigator.mediaSession.playbackState = 'playing' } catch { /* ignore */ }
   }
@@ -652,6 +663,10 @@ function schedulePcmFrame (buf) {
     if (!frames) return
 
     const buffer = ctx.createBuffer(channels, frames, pcm.sampleRate)
+    if (!r.loggedFirst) {
+      r.loggedFirst = true
+      console.log('[pcm-frame] first bufferRate=', buffer.sampleRate, 'frames=', frames, 'ctxRate=', ctx.sampleRate)
+    }
     for (let ch = 0; ch < channels; ch++) {
       const out = buffer.getChannelData(ch)
       for (let i = 0; i < frames; i++) {
@@ -676,8 +691,12 @@ function enqueueRelayBuffer (buffer) {
   const target = base.target + extra
   const maxDrift = base.maxDrift + extra
 
-  // nextTime 已过当前时间 = 缓冲区吃空（网络突发/卡顿），立即加缓冲
-  if (r.nextTime > 0 && r.nextTime < now) {
+  // 首包：直接垫满目标缓冲，避免开头连续欠载
+  if (!r.started) {
+    r.started = true
+    r.nextTime = now + target
+  } else if (r.nextTime > 0 && r.nextTime < now) {
+    // nextTime 已过当前时间 = 缓冲区吃空（网络突发/卡顿），立即加缓冲
     r.underruns = (r.underruns || 0) + 1
     r.extraBuffer = Math.min(0.3, extra + 0.04)
     r.lastUnderrunAt = performance.now()
@@ -750,6 +769,10 @@ function startRelayStats () {
     if (r.extraBuffer > 0 && performance.now() - (r.lastUnderrunAt || 0) > 8000) {
       r.extraBuffer = Math.max(0, r.extraBuffer - 0.01)
     }
+    if (r.underruns !== r.loggedUnderruns) {
+      r.loggedUnderruns = r.underruns
+      console.log('[pcm-stats] underruns=', r.underruns, 'extraBuffer=', Math.round((r.extraBuffer || 0) * 1000), 'ms', 'buffer=', bufMs, 'ms')
+    }
     if (state.connectedAt) el.stUptime.textContent = formatDuration(Date.now() - state.connectedAt)
   }, 1000)
 }
@@ -780,17 +803,38 @@ async function handleOffer (offer) {
     const ch = ev.channel
     if (!ch || ch.label !== 'pcmpcm') return
     ch.binaryType = 'arraybuffer'
-    initPcmSink({ sampleRate: 48000, channels: 2 }, 'dc')
+    let sinkReady = false
+    const ensureDcSink = (format) => {
+      if (sinkReady) return
+      sinkReady = true
+      initPcmSink(format || { sampleRate: 48000, channels: 2 }, 'dc')
+      setStreamState('正在播放电脑声音', '无损模式（P2P 直连）')
+      setOrb('live')
+      setNet('已连接', 'online')
+    }
     ch.onmessage = (e) => {
+      // 电脑端首条消息是 {type:'format', sampleRate, channels}（字符串）
+      if (typeof e.data === 'string') {
+        try {
+          const f = JSON.parse(e.data)
+          if (f && f.type === 'format') {
+            ensureDcSink(f)
+            if (state.relay.active && state.relay.pcm) {
+              state.relay.pcm.sampleRate = f.sampleRate || 48000
+              state.relay.pcm.channels = Math.min(2, f.channels || 2)
+            }
+          }
+        } catch { /* ignore */ }
+        return
+      }
       if (e.data instanceof ArrayBuffer) {
+        if (!sinkReady) ensureDcSink(null)
         state.relay.bytes += e.data.byteLength
         schedulePcmFrame(e.data)
       }
     }
     state.pcmCh = ch
-    setStreamState('正在播放电脑声音', '无损模式（P2P 直连）')
-    setOrb('live')
-    setNet('已连接', 'online')
+    setStreamState('正在建立无损通道…', 'P2P 数据通道已打开')
   }
 
   pc.ontrack = (ev) => {
