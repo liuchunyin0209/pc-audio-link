@@ -794,6 +794,8 @@ async function handleOffer (offer) {
   }
 
   pc.ontrack = (ev) => {
+    // 无损 PCM 场景下这条 Opus 音轨只是兼容旧页面的兜底，新页面忽略
+    if (state.pcmCh || (state.relay.active && state.relay.codec === 'pcm')) return
     const stream = ev.streams && ev.streams[0] ? ev.streams[0] : new MediaStream([ev.track])
     bindRemoteStream(stream)
     tuneReceiver(pc)

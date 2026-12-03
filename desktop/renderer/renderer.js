@@ -516,7 +516,11 @@ async function startOffer (restartIce = false) {
   state.pc = pc
 
   if (state.lossless) {
-    // 无损：不走音频轨，改用 DataChannel 直接传 PCM（仍为 P2P）
+    // 兼容兜底：同时带一条 Opus 音轨（新页面会忽略它，旧页面至少能出声）
+    for (const track of state.stream.getAudioTracks()) {
+      pc.addTrack(track, state.stream)
+    }
+    // 无损：主通道用 DataChannel 直接传 PCM（仍为 P2P）
     const dc = pc.createDataChannel('pcmpcm', { ordered: true })
     dc.binaryType = 'arraybuffer'
     dc.onopen = () => {

@@ -171,7 +171,9 @@ public class MainActivity extends Activity {
 
         setContentView(webView);
         applySystemBarInsets(webView);
-        webView.loadUrl(url);
+        // 加时间戳绕过 WebView 缓存，确保每次启动都拿到电脑端最新页面
+        String fresh = url + (url.contains("?") ? "&" : "?") + "_v=" + System.currentTimeMillis();
+        webView.loadUrl(fresh);
 
         // 前台服务保活（息屏不断）
         Intent svc = new Intent(this, MediaPlaybackService.class);
