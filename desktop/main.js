@@ -75,6 +75,15 @@ async function ensureEmbeddedServices () {
       tunnelChild = result.child
       bootstrap.publicUrl = result.url
       bootstrap.autostart = true
+
+      // 隧道意外断开时通知界面，避免旧二维码继续被使用
+      tunnelChild.on('exit', (code) => {
+        bootstrap.publicUrl = ''
+        if (win && !win.isDestroyed()) {
+          win.webContents.send('bootstrap-updated', { ...bootstrap, autostart: false, tunnelDown: true })
+        }
+        console.warn('[embedded] 隧道已断开，code=', code)
+      })
     }
   } catch (err) {
     console.error('[embedded] 隧道启动失败:', err.message)

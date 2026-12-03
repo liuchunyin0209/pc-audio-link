@@ -57,6 +57,7 @@ const state = {
   candidates: [],
   qualityKbps: 320,
   lossless: false,
+  lanUrl: '',
   // 上一次手机在线时使用的传输模式，用于网络切换后快速恢复
   lastMode: '',
   // 无损 P2P（DataChannel 直传 PCM）
@@ -231,6 +232,7 @@ async function start () {
     const wanUrl = wanBase ? `${wanBase}/?c=${room.code}` : ''
 
     state.joinUrl = lanUrl || wanUrl
+    state.lanUrl = lanUrl
     renderShareCard(room.code, { lanUrl, wanUrl })
 
     state.wanted = true
@@ -1156,9 +1158,28 @@ function init () {
 function handleBootstrap (info) {
   if (!info) return
   if (info.serverUrl) el.serverUrl.value = info.serverUrl
+
+  if (info.tunnelDown) {
+    el.publicUrl.value = ''
+    if (state.room) {
+      state.joinUrl = state.lanUrl || ''
+      renderShareCard(state.room.code, { lanUrl: state.lanUrl, wanUrl: '' })
+      el.liveHint.textContent = '公网隧道已断开：外网二维码失效，需重启程序才能恢复。'
+    }
+    return
+  }
+
   if (info.publicUrl) {
     el.publicUrl.value = info.publicUrl
     if (!state.wanted) el.setupHint.textContent = '已自动填入公网地址，正在开始共享…'
+    // 共享中隧道地址更新（比如重启后域名变化）：同步刷新二维码
+    if (state.room) {
+      const wanUrl = `${info.publicUrl.replace(/\/+$/, '')}/?c=${state.room.code}`
+      if (wanUrl !== state.joinUrl) {
+        state.joinUrl = state.lanUrl || wanUrl
+        renderShareCard(state.room.code, { lanUrl: state.lanUrl, wanUrl })
+      }
+    }
   }
   if (info.autostart && !state.wanted) {
     // 桌面端已拿到采集授权（setDisplayMediaRequestHandler），可直接开始；
