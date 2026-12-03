@@ -13,3 +13,6 @@ desktop/assets/icon.ico
 # 本地发布用（SSH 私钥 / 登录日志）
 .git-ssh/
 .gh-login.log
+
+# 构建产物
+*.apk
