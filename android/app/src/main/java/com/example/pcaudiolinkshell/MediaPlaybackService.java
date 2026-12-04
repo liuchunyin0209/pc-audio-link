@@ -7,31 +7,54 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.graphics.drawable.Icon;
 import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
 import android.media.AudioManager;
+import android.media.MediaMetadata;
+import android.media.session.MediaSession;
+import android.media.session.PlaybackState;
 import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
+import android.util.Log;
 
 /**
- * 前台服务：保证息屏后进程与网络不被回收，并持有音频焦点。
- * 实际播放仍由 WebView 内的页面负责。
+ * 前台媒体服务：原生 AudioTrack 播放 + MediaSession（锁屏/通知栏播放卡片）。
+ * 同时持有 CPU 唤醒锁、高性能 Wi-Fi 锁与音频焦点，尽量保证息屏不断。
  */
 public class MediaPlaybackService extends Service {
 
+    private static final String TAG = "PCAudioLinkSvc";
     private static final String CHANNEL_ID = "pc_audio_link_playback";
     private static final int NOTIFY_ID = 1001;
+    static final String ACTION_TOGGLE = "com.example.pcaudiolinkshell.TOGGLE";
+    static final String ACTION_STOP = "com.example.pcaudiolinkshell.STOP";
+
+    private static volatile MediaPlaybackService instance;
+
+    public static MediaPlaybackService getInstance() {
+        return instance;
+    }
+
+    /** 由 PcmPlayer 调用，同步播放状态到 MediaSession 与通知 */
+    public static void notifyNativePlaying(boolean playing) {
+        MediaPlaybackService s = instance;
+        if (s != null) s.setPlaying(playing);
+    }
 
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
     private AudioManager audioManager;
     private AudioFocusRequest focusRequest;
+    private MediaSession mediaSession;
+    private boolean playing = false;
 
     @Override
     public void onCreate() {
         super.onCreate();
+        instance = this;
 
         PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PCAudioLink:Playback");
@@ -48,6 +71,43 @@ public class MediaPlaybackService extends Service {
 
         audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         requestAudioFocus();
+        setupMediaSession();
+    }
+
+    private void setupMediaSession() {
+        try {
+            mediaSession = new MediaSession(this, "PCAudioLink");
+            mediaSession.setFlags(MediaSession.FLAG_HANDLES_MEDIA_BUTTONS
+                | MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS);
+            mediaSession.setMetadata(new MediaMetadata.Builder()
+                .putString(MediaMetadata.METADATA_KEY_TITLE, "电脑声音")
+                .putString(MediaMetadata.METADATA_KEY_ARTIST, "PC Audio Link")
+                .putLong(MediaMetadata.METADATA_KEY_DURATION, -1)
+                .build());
+            mediaSession.setCallback(new MediaSession.Callback() {
+                @Override
+                public void onPlay() {
+                    PcmPlayer.get().resume();
+                    setPlaying(true);
+                }
+
+                @Override
+                public void onPause() {
+                    PcmPlayer.get().pause();
+                    setPlaying(false);
+                }
+
+                @Override
+                public void onStop() {
+                    PcmPlayer.get().stop();
+                    setPlaying(false);
+                }
+            });
+            mediaSession.setActive(true);
+            setPlaying(false);
+        } catch (Exception e) {
+            Log.w(TAG, "MediaSession 初始化失败: " + e.getMessage());
+        }
     }
 
     private void requestAudioFocus() {
@@ -59,7 +119,16 @@ public class MediaPlaybackService extends Service {
                 .build();
             focusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
                 .setAudioAttributes(attrs)
-                .setOnAudioFocusChangeListener(change -> { /* 由 WebView 内部媒体元素自行处理 */ })
+                .setOnAudioFocusChangeListener(change -> {
+                    if (change == AudioManager.AUDIOFOCUS_LOSS
+                        || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                        PcmPlayer.get().pause();
+                        setPlaying(false);
+                    } else if (change == AudioManager.AUDIOFOCUS_GAIN) {
+                        PcmPlayer.get().resume();
+                        setPlaying(true);
+                    }
+                })
                 .build();
             audioManager.requestAudioFocus(focusRequest);
         } else {
@@ -69,17 +138,57 @@ public class MediaPlaybackService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        startForeground(NOTIFY_ID, buildNotification());
+        String action = intent != null ? intent.getAction() : null;
+        if (ACTION_TOGGLE.equals(action)) {
+            if (PcmPlayer.get().isRunning() && !PcmPlayer.get().isPaused()) {
+                PcmPlayer.get().pause();
+                setPlaying(false);
+            } else {
+                PcmPlayer.get().resume();
+                setPlaying(true);
+            }
+        } else if (ACTION_STOP.equals(action)) {
+            PcmPlayer.get().stop();
+            setPlaying(false);
+        }
+        startForeground(NOTIFY_ID, buildNotification(playing));
         return START_STICKY;
     }
 
-    private Notification buildNotification() {
+    private void setPlaying(boolean p) {
+        playing = p;
+        try {
+            if (mediaSession != null) {
+                int state = p ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED;
+                long actions = PlaybackState.ACTION_PLAY
+                    | PlaybackState.ACTION_PAUSE
+                    | PlaybackState.ACTION_PLAY_PAUSE
+                    | PlaybackState.ACTION_STOP;
+                mediaSession.setPlaybackState(new PlaybackState.Builder()
+                    .setActions(actions)
+                    .setState(state, PlaybackState.PLAYBACK_POSITION_UNKNOWN, 1.0f)
+                    .build());
+            }
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) nm.notify(NOTIFY_ID, buildNotification(p));
+        } catch (Exception ignored) { }
+    }
+
+    private PendingIntent serviceIntent(String action, int requestCode) {
+        Intent i = new Intent(this, MediaPlaybackService.class).setAction(action);
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) flags |= PendingIntent.FLAG_IMMUTABLE;
+        return PendingIntent.getService(this, requestCode, i, flags);
+    }
+
+    private Notification buildNotification(boolean isPlaying) {
         NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             NotificationChannel channel = new NotificationChannel(
                 CHANNEL_ID, "音频播放", NotificationManager.IMPORTANCE_LOW);
             channel.setDescription("保持息屏播放不中断");
-            nm.createNotificationChannel(channel);
+            channel.setShowBadge(false);
+            if (nm != null) nm.createNotificationChannel(channel);
         }
 
         Intent open = new Intent(this, MainActivity.class);
@@ -94,18 +203,41 @@ public class MediaPlaybackService extends Service {
             ? new Notification.Builder(this, CHANNEL_ID)
             : new Notification.Builder(this);
 
-        return builder
-            .setContentTitle("PC Audio Link")
-            .setContentText("正在播放电脑声音（息屏保持运行）")
+        builder.setContentTitle("电脑声音")
+            .setContentText(isPlaying ? "正在播放 · 蓝牙耳机" : "已暂停（息屏保持运行）")
             .setSmallIcon(android.R.drawable.ic_media_play)
             .setContentIntent(content)
             .setOngoing(true)
-            .build();
+            .setOnlyAlertOnce(true)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .addAction(new Notification.Action.Builder(
+                Icon.createWithResource(this, isPlaying ? android.R.drawable.ic_media_pause : android.R.drawable.ic_media_play),
+                isPlaying ? "暂停" : "播放",
+                serviceIntent(ACTION_TOGGLE, 1)).build())
+            .addAction(new Notification.Action.Builder(
+                Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel),
+                "停止",
+                serviceIntent(ACTION_STOP, 2)).build());
+
+        if (mediaSession != null) {
+            builder.setStyle(new Notification.MediaStyle()
+                .setMediaSession(mediaSession.getSessionToken())
+                .setShowActionsInCompactView(0));
+        }
+        return builder.build();
     }
 
     @Override
     public void onDestroy() {
+        instance = null;
         try { PcmPlayer.get().stop(); } catch (Exception ignored) { }
+        try {
+            if (mediaSession != null) {
+                mediaSession.setActive(false);
+                mediaSession.release();
+                mediaSession = null;
+            }
+        } catch (Exception ignored) { }
         try {
             if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
         } catch (Exception ignored) { }

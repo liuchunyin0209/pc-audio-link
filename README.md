@@ -187,6 +187,7 @@ npm.cmd run tunnel
 
 - **WebView** 加载同一套 PWA 页面（配对码、无损、Opus、统计全部复用）
 - **无损音频由原生 AudioTrack 播放**：PCM 通过 JSBridge（`PCLinkNative.postPcm`）交给 Java `PcmPlayer`，固定 48kHz/16bit/立体声 + USAGE_MEDIA，蓝牙从第一秒就走 A2DP；队列上限约 500ms，实测延迟几十毫秒，也避开了 WebView 重采样造成的变调与启动卡顿
+- **原生 MediaSession**：通知栏/锁屏显示「电脑声音 · PC Audio Link」播放卡片，支持播放/暂停/停止；音频焦点丢失时自动暂停
 - **前台服务 + 部分唤醒锁 + Wi-Fi 高性能锁 + 音频焦点**：锁屏后不被系统回收，通知栏常驻「正在播放电脑声音」
 - **扫码连接**：首页点「扫码连接」直接扫桌面端二维码，自动填入地址（含配对码）并加载；扫码页已锁竖屏，不会有横屏闪动
 - 长按屏幕可修改电脑地址；返回键退出前确认
