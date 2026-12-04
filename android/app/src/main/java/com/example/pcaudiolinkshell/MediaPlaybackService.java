@@ -5,8 +5,10 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.graphics.drawable.Icon;
 import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
@@ -50,6 +52,7 @@ public class MediaPlaybackService extends Service {
     private AudioFocusRequest focusRequest;
     private MediaSession mediaSession;
     private boolean playing = false;
+    private BroadcastReceiver screenReceiver;
 
     @Override
     public void onCreate() {
@@ -72,6 +75,40 @@ public class MediaPlaybackService extends Service {
         audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         requestAudioFocus();
         setupMediaSession();
+        registerScreenReceiver();
+    }
+
+    /** 息屏时把接收搬到原生（仅无损 PCM），亮屏时交还给网页 */
+    private void registerScreenReceiver() {
+        screenReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                String action = intent != null ? intent.getAction() : null;
+                if (Intent.ACTION_SCREEN_OFF.equals(action)) {
+                    boolean canTakeover = PcmBridge.isTakeoverEnabled()
+                        && "pcm".equals(PcmBridge.getCodec())
+                        && PcmBridge.getWsUrl() != null
+                        && PcmBridge.getCode() != null
+                        && PcmPlayer.get().isRunning()
+                        && !PcmPlayer.get().isPaused();
+                    if (canTakeover) {
+                        Log.i(TAG, "息屏：启动原生接管");
+                        NativePcmClient.get().start(PcmBridge.getWsUrl(), PcmBridge.getCode());
+                    } else {
+                        Log.i(TAG, "息屏：不满足接管条件（开关/编码/会话）");
+                    }
+                } else if (Intent.ACTION_SCREEN_ON.equals(action)) {
+                    if (NativePcmClient.get().isActive()) {
+                        Log.i(TAG, "亮屏：结束原生接管，交还网页");
+                        NativePcmClient.get().stop();
+                    }
+                }
+            }
+        };
+        IntentFilter filter = new IntentFilter();
+        filter.addAction(Intent.ACTION_SCREEN_OFF);
+        filter.addAction(Intent.ACTION_SCREEN_ON);
+        registerReceiver(screenReceiver, filter);
     }
 
     private void setupMediaSession() {
@@ -151,7 +188,14 @@ public class MediaPlaybackService extends Service {
             PcmPlayer.get().stop();
             setPlaying(false);
         }
-        startForeground(NOTIFY_ID, buildNotification(playing));
+        try {
+            startForeground(NOTIFY_ID, buildNotification(playing));
+        } catch (Exception e) {
+            // Android 12+ 后台重启服务时可能被禁止前台化，避免崩溃循环
+            Log.w(TAG, "startForeground 被拒: " + e.getMessage());
+            stopSelf();
+            return START_NOT_STICKY;
+        }
         return START_STICKY;
     }
 
@@ -230,6 +274,10 @@ public class MediaPlaybackService extends Service {
     @Override
     public void onDestroy() {
         instance = null;
+        try {
+            if (screenReceiver != null) unregisterReceiver(screenReceiver);
+        } catch (Exception ignored) { }
+        try { NativePcmClient.get().stop(); } catch (Exception ignored) { }
         try { PcmPlayer.get().stop(); } catch (Exception ignored) { }
         try {
             if (mediaSession != null) {

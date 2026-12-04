@@ -16,6 +16,8 @@ const el = {
   btnTone: $('#btnTone'),
   btnReconnect: $('#btnReconnect'),
   btnDisconnect: $('#btnDisconnect'),
+  takeoverRow: $('#takeoverRow'),
+  nativeTakeover: $('#nativeTakeover'),
   streamState: $('#streamState'),
   subState: $('#subState'),
   secureHint: $('#secureHint'),
@@ -221,6 +223,12 @@ document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') {
     acquireWakeLock()
     ensurePlaying()
+    // 亮屏且原生接管已释放：信令断了就主动恢复会话
+    setTimeout(() => {
+      let active = false
+      try { active = !!(window.PCLinkNative && window.PCLinkNative.isTakeoverActive && window.PCLinkNative.isTakeoverActive()) } catch { /* ignore */ }
+      if (!active && (!state.ws || state.ws.readyState !== WebSocket.OPEN)) reconnectNow()
+    }, 700)
   }
 })
 window.addEventListener('pageshow', () => { if (state.wanted) ensurePlaying() })
@@ -295,6 +303,14 @@ function openWs () {
     if (state.ws !== ws) return
     state.ws = null
     if (!state.wanted) return
+    // 息屏原生接管中：服务端主动踢掉网页连接是预期行为，不要重连也不停原生播放
+    let nativeActive = false
+    try { nativeActive = !!(window.PCLinkNative && window.PCLinkNative.isTakeoverActive && window.PCLinkNative.isTakeoverActive()) } catch { /* ignore */ }
+    if (nativeActive) {
+      setNet('已断开', 'error')
+      setStreamState('息屏原生接管中…', '声音由 App 后台直接播放')
+      return
+    }
     setNet('已断开', 'error')
     if (state.relay.active) stopRelayPlayback()
     setStreamState(state.pc ? '信令断开，音频继续中' : '信令断开，正在重连…')
@@ -323,6 +339,9 @@ function scheduleReconnect () {
   if (state.retryTimer) return
   state.retryTimer = setTimeout(() => {
     state.retryTimer = null
+    try {
+      if (window.PCLinkNative && window.PCLinkNative.isTakeoverActive && window.PCLinkNative.isTakeoverActive()) return
+    } catch { /* ignore */ }
     if (state.wanted) openWs()
   }, 2000)
 }
@@ -378,6 +397,10 @@ function handleMessage (msg) {
       break
 
     case 'peer-left':
+      // 息屏原生接管中：旧网页连接被服务端替换是预期行为，不要拆原生播放
+      try {
+        if (window.PCLinkNative && window.PCLinkNative.isTakeoverActive && window.PCLinkNative.isTakeoverActive()) return
+      } catch { /* ignore */ }
       setStreamState('电脑已断开', '在电脑端重新点击「开始共享」')
       setOrb('')
       teardownPeer()
@@ -402,6 +425,13 @@ function handleMessage (msg) {
     case 'error':
       toast(msg.message || '发生错误')
       if (msg.code === 'room_not_found' || msg.code === 'room_expired' || msg.code === 'room_closed' || msg.code === 'replaced') {
+        // 息屏接管时被服务端替换的是旧网页连接，不能因此停掉原生播放
+        try {
+          if (window.PCLinkNative && window.PCLinkNative.isTakeoverActive && window.PCLinkNative.isTakeoverActive()) {
+            setNet('已断开', 'error')
+            return
+          }
+        } catch { /* ignore */ }
         setNet('配对失败', 'error')
         setStreamState(msg.message)
         stopAll(false)
@@ -496,6 +526,7 @@ function initPcmSink (format, via) {
   // 优先走 App 原生 AudioTrack：48kHz/16bit/立体声，USAGE_MEDIA
   if (HAS_NATIVE_PCM) {
     try {
+      window.PCLinkNative.setCodec('pcm')
       window.PCLinkNative.startPcm(rate, chn)
       window.PCLinkNative.setVolume(Number(el.volume.value) / 100 || 1)
     } catch { /* ignore */ }
@@ -555,6 +586,9 @@ function startRelayPlayback (format = {}) {
   stopRelayPlayback()
 
   const isPcm = format.codec === 'pcm'
+  if (HAS_NATIVE_PCM) {
+    try { window.PCLinkNative.setCodec(isPcm ? 'pcm' : 'opus') } catch { /* ignore */ }
+  }
 
   if (!isPcm && (typeof window.AudioDecoder !== 'function' || typeof window.EncodedAudioChunk !== 'function')) {
     setStreamState('当前浏览器不支持中继解码', '请更新 Chrome / Edge 到最新版本')
@@ -904,6 +938,9 @@ async function handleOffer (offer) {
   pc.ontrack = (ev) => {
     // 无损 PCM 场景下这条 Opus 音轨只是兼容旧页面的兜底，新页面忽略
     if (state.pcmCh || (state.relay.active && state.relay.codec === 'pcm')) return
+    if (HAS_NATIVE_PCM) {
+      try { window.PCLinkNative.setCodec('opus') } catch { /* ignore */ }
+    }
     const stream = ev.streams && ev.streams[0] ? ev.streams[0] : new MediaStream([ev.track])
     bindRemoteStream(stream)
     tuneReceiver(pc)
@@ -1018,6 +1055,10 @@ function connect (code) {
   state.code = c
   state.wanted = true
   try { localStorage.setItem('pclink.code', c) } catch { /* ignore */ }
+  // 告诉原生：当前会话地址与配对码（息屏接管用）
+  if (HAS_NATIVE_PCM) {
+    try { window.PCLinkNative.setSessionInfo(wsUrl(), c) } catch { /* ignore */ }
+  }
 
   const url = new URL(location.href)
   url.searchParams.set('c', c)
@@ -1070,6 +1111,13 @@ el.btnReconnect.addEventListener('click', () => reconnectNow())
 // 手动重连：彻底清掉旧会话（信令/WebRTC/中继/原生播放器）再重开，避免残留状态
 function reconnectNow () {
   if (!state.code) return
+  // 息屏接管还没结束时先等一下（亮屏时原生会先释放）
+  try {
+    if (window.PCLinkNative && window.PCLinkNative.isTakeoverActive && window.PCLinkNative.isTakeoverActive()) {
+      setTimeout(reconnectNow, 600)
+      return
+    }
+  } catch { /* ignore */ }
   if (state.retryTimer) {
     clearTimeout(state.retryTimer)
     state.retryTimer = null
@@ -1085,6 +1133,22 @@ function reconnectNow () {
 }
 el.btnTone.addEventListener('click', playTestTone)
 el.btnToneConnect.addEventListener('click', playTestTone)
+
+// 息屏原生接管开关（仅 App 内可用）
+if (HAS_NATIVE_PCM) {
+  try {
+    el.takeoverRow.style.display = ''
+    const saved = localStorage.getItem('pclink.takeover')
+    const on = saved == null ? true : saved === '1'
+    el.nativeTakeover.checked = on
+    window.PCLinkNative.setTakeoverEnabled(on)
+    el.nativeTakeover.addEventListener('change', () => {
+      const v = el.nativeTakeover.checked
+      try { localStorage.setItem('pclink.takeover', v ? '1' : '0') } catch { /* ignore */ }
+      try { window.PCLinkNative.setTakeoverEnabled(v) } catch { /* ignore */ }
+    })
+  } catch { /* ignore */ }
+}
 
 function setupMediaSession () {
   if (!('mediaSession' in navigator)) return

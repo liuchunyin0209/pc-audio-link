@@ -27,6 +27,7 @@ public final class PcmPlayer {
     private Thread thread;
     private volatile boolean running = false;
     private volatile boolean paused = false;
+    private final Object writeLock = new Object();
     private final ArrayDeque<byte[]> queue = new ArrayDeque<>();
     private int queuedBytes = 0;
     private float volume = 1f;
@@ -92,10 +93,14 @@ public final class PcmPlayer {
                     queuedBytes -= data.length;
                 }
             }
-            if (data != null && track != null) {
-                try {
-                    track.write(data, 0, data.length);
-                } catch (Exception ignored) { }
+            if (data != null) {
+                synchronized (writeLock) {
+                    if (track != null && running) {
+                        try {
+                            track.write(data, 0, data.length);
+                        } catch (Exception ignored) { }
+                    }
+                }
             }
             long now = SystemClock.uptimeMillis();
             if (now - lastLog >= 5000) {
@@ -166,16 +171,21 @@ public final class PcmPlayer {
         running = false;
         paused = false;
         notifyAll();
-        if (thread != null) {
-            try { thread.join(300); } catch (InterruptedException ignored) { }
-            thread = null;
-        }
+        // 先 pause/flush 解除可能阻塞的 write，再等写线程退出，最后才 release，避免原生崩溃
         if (track != null) {
             try { track.pause(); } catch (Exception ignored) { }
             try { track.flush(); } catch (Exception ignored) { }
-            try { track.stop(); } catch (Exception ignored) { }
-            try { track.release(); } catch (Exception ignored) { }
-            track = null;
+        }
+        if (thread != null) {
+            try { thread.join(500); } catch (InterruptedException ignored) { }
+            thread = null;
+        }
+        synchronized (writeLock) {
+            if (track != null) {
+                try { track.stop(); } catch (Exception ignored) { }
+                try { track.release(); } catch (Exception ignored) { }
+                track = null;
+            }
         }
         queue.clear();
         queuedBytes = 0;

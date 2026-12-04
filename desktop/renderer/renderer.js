@@ -402,6 +402,14 @@ function handleMessage (msg) {
       stopRelay()
       break
 
+    case 'relay':
+      // 手机原生接管：请求立即切中继（无损时发 PCM，原生侧不做 WebRTC）
+      if (msg.action === 'request' && state.wanted) {
+        teardownPeer()
+        startRelay()
+      }
+      break
+
     case 'signal':
       handleSignal(msg.data)
       break

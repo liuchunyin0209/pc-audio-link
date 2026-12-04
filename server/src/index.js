@@ -214,11 +214,15 @@ function detach (ws) {
   const room = ws.room
   if (!room) return
   const peer = peerOf(ws)
+  // 只有“当前连接”离开才通知对端；被替换的旧连接迟到关闭时不要打扰新会话
+  const wasCurrent =
+    (ws.role === 'desktop' && room.desktop === ws) ||
+    (ws.role === 'phone' && room.phone === ws)
   if (ws.role === 'desktop' && room.desktop === ws) room.desktop = null
   if (ws.role === 'phone' && room.phone === ws) room.phone = null
   ws.room = null
   ws.role = null
-  if (peer) notify(peer, { t: 'peer-left' })
+  if (peer && wasCurrent) notify(peer, { t: 'peer-left' })
 }
 
 function handleHello (ws, msg) {
