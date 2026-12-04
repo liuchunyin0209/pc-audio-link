@@ -373,7 +373,9 @@ function handleMessage (msg) {
   switch (msg.t) {
     case 'hello-ok':
       if (msg.peers && msg.peers.phone) {
-        // 手机端已在房间（例如电脑端重连），主动发起推流
+        // 手机端已在房间（例如电脑端重连）：强制重建，旧连接可能已失效
+        teardownPeer()
+        stopRelay()
         startOffer()
       }
       break
@@ -382,6 +384,9 @@ function handleMessage (msg) {
       if (msg.role === 'phone') {
         setBadge('手机已加入', 'wait')
         el.liveHint.textContent = '正在建立 WebRTC 音频通道…'
+        // 手机重连后旧 PC 往往还停留在 connected，必须先拆掉，否则 startOffer 会直接返回
+        teardownPeer()
+        stopRelay()
         startOffer()
       }
       break

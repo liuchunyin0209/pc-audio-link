@@ -17,6 +17,7 @@ const BASE = process.env.E2E_BASE || 'http://127.0.0.1:7801'
 const FORCE_RELAY = process.env.E2E_FORCE_RELAY === '1' || process.argv.includes('--relay')
 const LOW_LATENCY = process.env.E2E_LOW_LATENCY === '1' || process.argv.includes('--ll')
 const LOSSLESS = process.env.E2E_LOSSLESS === '1' || process.argv.includes('--lossless')
+const TEST_RECONNECT = process.env.E2E_RECONNECT === '1' || process.argv.includes('--reconnect')
 const WAIT = (ms) => new Promise((r) => setTimeout(r, ms))
 
 function log (...args) { console.log('[e2e]', ...args) }
@@ -237,6 +238,40 @@ app.whenReady().then(async () => {
     log('测试音期间手机端接收:', JSON.stringify(media))
 
     await desktopWin.webContents.executeJavaScript(`(() => { try { window.__e2eTone.close() } catch (e) {} return 'tone stopped' })()`)
+
+    if (TEST_RECONNECT) {
+      log('点击手机端「重新连接」，验证会话能自动恢复')
+      await phoneWin.webContents.executeJavaScript(`document.querySelector('#btnReconnect').click(); 'clicked'`)
+      const recovered = await phoneWin.webContents.executeJavaScript(`(async () => {
+        const t0 = performance.now()
+        while (performance.now() - t0 < 15000) {
+          const s = window.__pcaudio
+          const relayOk = s.relay && s.relay.active && s.relay.bytes > 0
+          const p2pOk = s.pc && s.pc.connectionState === 'connected'
+          if (relayOk || p2pOk) return true
+          await new Promise((r) => setTimeout(r, 300))
+        }
+        return false
+      })()`)
+      if (!recovered) return fail('重新连接后 15 秒内未恢复音频通道')
+      const extra = await phoneWin.webContents.executeJavaScript(`(async () => {
+        const s = window.__pcaudio
+        const read = async () => {
+          if (s.relay && s.relay.active) return s.relay.bytes
+          if (!s.pc) return 0
+          const report = await s.pc.getStats()
+          let ib = null
+          report.forEach((x) => { if (x.type === 'inbound-rtp' && x.kind === 'audio') ib = x })
+          return ib ? ib.bytesReceived : 0
+        }
+        const a = await read()
+        await new Promise((r) => setTimeout(r, 2500))
+        const b = await read()
+        return b - a
+      })()`)
+      if (!(extra > 0)) return fail('重新连接后音频未继续传输')
+      log('[reconnect] ok bytes+' + extra)
+    }
 
     if (!(media.kbps >= 8)) return fail('测试音期间码率过低，音频可能未真正传输: ' + media.kbps + ' kbps')
     if (LOSSLESS && !(media.kbps >= 1000)) return fail('无损模式码率异常偏低（预期 ≈1500 kbps）: ' + media.kbps + ' kbps')

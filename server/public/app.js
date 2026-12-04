@@ -256,6 +256,10 @@ function send (obj) {
 }
 
 function openWs () {
+  if (state.retryTimer) {
+    clearTimeout(state.retryTimer)
+    state.retryTimer = null
+  }
   closeWs()
 
   let ws
@@ -275,6 +279,7 @@ function openWs () {
   }
 
   ws.onmessage = (ev) => {
+    if (state.ws !== ws) return
     // 二进制帧 = 中继音频（Opus）
     if (ev.data instanceof ArrayBuffer) {
       handleRelayFrame(ev.data)
@@ -286,7 +291,9 @@ function openWs () {
   }
 
   ws.onclose = () => {
-    if (state.ws === ws) state.ws = null
+    // 旧连接的关闭事件迟到时忽略，否则会误杀新连接并触发重复重连
+    if (state.ws !== ws) return
+    state.ws = null
     if (!state.wanted) return
     setNet('已断开', 'error')
     if (state.relay.active) stopRelayPlayback()
@@ -295,16 +302,21 @@ function openWs () {
   }
 
   ws.onerror = () => {
+    if (state.ws !== ws) return
     setNet('网络错误', 'error')
   }
 }
 
 function closeWs () {
-  if (state.ws) {
-    const ws = state.ws
-    state.ws = null
-    try { ws.close() } catch { /* ignore */ }
-  }
+  const ws = state.ws
+  if (!ws) return
+  state.ws = null
+  // 主动关闭时摘掉事件，避免旧 socket 的 onclose 干扰新会话
+  ws.onopen = null
+  ws.onmessage = null
+  ws.onclose = null
+  ws.onerror = null
+  try { ws.close() } catch { /* ignore */ }
 }
 
 function scheduleReconnect () {
@@ -1053,11 +1065,24 @@ el.codeInput.addEventListener('input', () => {
 })
 
 el.btnDisconnect.addEventListener('click', () => stopAll())
-el.btnReconnect.addEventListener('click', () => {
+el.btnReconnect.addEventListener('click', () => reconnectNow())
+
+// 手动重连：彻底清掉旧会话（信令/WebRTC/中继/原生播放器）再重开，避免残留状态
+function reconnectNow () {
+  if (!state.code) return
+  if (state.retryTimer) {
+    clearTimeout(state.retryTimer)
+    state.retryTimer = null
+  }
   teardownPeer()
-  setStreamState('正在重新连接…')
+  stopRelayPlayback()
+  closeWs()
+  setNet('连接中…')
+  setStreamState('正在重新连接…', '重新建立音频通道')
+  setOrb('wait')
+  acquireWakeLock()
   openWs()
-})
+}
 el.btnTone.addEventListener('click', playTestTone)
 el.btnToneConnect.addEventListener('click', playTestTone)
 
