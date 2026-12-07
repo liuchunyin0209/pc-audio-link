@@ -254,12 +254,19 @@ el.audio.addEventListener('pause', () => {
 
 // ---------- WebSocket 信令 ----------
 function wsUrl () {
-  const base = state.baseUrl || location.origin
+  const base = normalizeBase(state.baseUrl || location.origin)
   return base.replace(/^http/, 'ws').replace(/\/+$/, '') + '/ws'
+}
+
+// 节点地址规范化：只保留 origin，避免把 ?c= 等查询串拼进 /healthz 或 /ws
+function normalizeBase (v) {
+  if (!v) return ''
+  try { return new URL(v).origin } catch { return String(v).replace(/[?#].*$/, '').replace(/\/+$/, '') }
 }
 
 // 探测某个节点是否可达（超时 1.5s）
 function probeBase (base) {
+  base = normalizeBase(base)
   return new Promise((resolve) => {
     if (!base) return resolve(false)
     let done = false
@@ -278,11 +285,11 @@ function probeBase (base) {
 
 // 按当前网络选择最优节点：内网可达优先内网，否则外网
 async function pickBase () {
-  const lan = (state.nodes && state.nodes.lan) || ''
-  const wan = (state.nodes && state.nodes.wan) || ''
+  const lan = normalizeBase(state.nodes && state.nodes.lan)
+  const wan = normalizeBase(state.nodes && state.nodes.wan)
   if (lan && await probeBase(lan)) return lan
   if (wan && await probeBase(wan)) return wan
-  return state.baseUrl || lan || wan || location.origin
+  return normalizeBase(state.baseUrl) || lan || wan || location.origin
 }
 
 function send (obj) {
@@ -351,6 +358,20 @@ function openWs () {
     if (state.ws !== ws) return
     setNet('网络错误', 'error')
   }
+
+  // 内网 WS 4 秒未建立（如 https 页面被混合内容拦截）时自动回退外网节点
+  const fallbackTimer = setTimeout(() => {
+    if (state.ws !== ws || ws.readyState === WebSocket.OPEN) return
+    const origin = normalizeBase(location.origin)
+    const wan = normalizeBase(state.nodes && state.nodes.wan)
+    if (state.baseUrl !== origin && wan && state.baseUrl !== wan) {
+      console.log('[net] 当前节点连接超时，回退外网:', wan)
+      state.baseUrl = wan
+      openWs()
+    }
+  }, 4000)
+  ws.addEventListener('open', () => clearTimeout(fallbackTimer))
+  ws.addEventListener('close', () => clearTimeout(fallbackTimer))
 }
 
 function closeWs () {
@@ -1255,11 +1276,11 @@ function init () {
   // 双节点：扫码 URL 同时携带 lan/wan，并持久化供下次直接使用
   try {
     const saved = JSON.parse(localStorage.getItem('pclink.nodes') || '{}')
-    if (saved.lan) state.nodes.lan = saved.lan
-    if (saved.wan) state.nodes.wan = saved.wan
+    if (saved.lan) state.nodes.lan = normalizeBase(saved.lan)
+    if (saved.wan) state.nodes.wan = normalizeBase(saved.wan)
   } catch { /* ignore */ }
-  if (params.get('lan')) state.nodes.lan = params.get('lan')
-  if (params.get('wan')) state.nodes.wan = params.get('wan')
+  if (params.get('lan')) state.nodes.lan = normalizeBase(params.get('lan'))
+  if (params.get('wan')) state.nodes.wan = normalizeBase(params.get('wan'))
   // 旧二维码没有双参数时，用当前来源捜平
   if (!state.nodes.lan && isPrivateHost()) state.nodes.lan = location.origin
   if (!state.nodes.wan && location.protocol === 'https:') state.nodes.wan = location.origin

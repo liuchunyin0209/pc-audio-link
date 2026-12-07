@@ -279,14 +279,20 @@ function fillQr (imgEl, urlEl, url) {
 
 function buildNodeUrl (base, code, lanUrl, wanUrl) {
   if (!base) return ''
+  const originOf = (v) => {
+    try { return new URL(v).origin } catch { return String(v || '').replace(/[?#].*$/, '').replace(/\/+$/, '') }
+  }
   try {
     const u = new URL(base)
+    u.search = ''
+    u.hash = ''
     u.searchParams.set('c', code)
-    if (lanUrl) u.searchParams.set('lan', String(lanUrl).replace(/\/+$/, ''))
-    if (wanUrl) u.searchParams.set('wan', String(wanUrl).replace(/\/+$/, ''))
+    // 节点参数必须是纯 origin（不能带 ?c=），否则手机端拼 /healthz 与 /ws 会错
+    if (lanUrl) u.searchParams.set('lan', originOf(lanUrl))
+    if (wanUrl) u.searchParams.set('wan', originOf(wanUrl))
     return u.toString()
   } catch {
-    return `${base}/?c=${code}`
+    return `${originOf(base)}/?c=${code}`
   }
 }
 
