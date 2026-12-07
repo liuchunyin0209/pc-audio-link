@@ -55,6 +55,9 @@ const state = {
   muted: false,
   lastVolume: 1,
   lowLatency: false,
+  // 双节点：局域网 / 外网地址，扫码时一并带入，可按网络自动切换
+  nodes: { lan: '', wan: '' },
+  baseUrl: '',
   // 隧道中继播放（P2P 打不通时由电脑端切换过来）
   relay: { active: false, decoder: null, codec: 'opus', pcm: null, ctx: null, gain: null, nextTime: 0, bytes: 0, frames: 0, prevBytes: 0, prevTs: 0, ts: 0, extraBuffer: 0, underruns: 0, lastUnderrunAt: 0, via: 'ws' },
   // 无损 P2P 数据通道
@@ -251,8 +254,35 @@ el.audio.addEventListener('pause', () => {
 
 // ---------- WebSocket 信令 ----------
 function wsUrl () {
-  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
-  return `${proto}//${location.host}/ws`
+  const base = state.baseUrl || location.origin
+  return base.replace(/^http/, 'ws').replace(/\/+$/, '') + '/ws'
+}
+
+// 探测某个节点是否可达（超时 1.5s）
+function probeBase (base) {
+  return new Promise((resolve) => {
+    if (!base) return resolve(false)
+    let done = false
+    const finish = (ok) => { if (!done) { done = true; resolve(ok) } }
+    const timer = setTimeout(() => finish(false), 1500)
+    try {
+      fetch(base.replace(/\/+$/, '') + '/healthz', { cache: 'no-store' })
+        .then((r) => { clearTimeout(timer); finish(r.ok) })
+        .catch(() => { clearTimeout(timer); finish(false) })
+    } catch {
+      clearTimeout(timer)
+      finish(false)
+    }
+  })
+}
+
+// 按当前网络选择最优节点：内网可达优先内网，否则外网
+async function pickBase () {
+  const lan = (state.nodes && state.nodes.lan) || ''
+  const wan = (state.nodes && state.nodes.wan) || ''
+  if (lan && await probeBase(lan)) return lan
+  if (wan && await probeBase(wan)) return wan
+  return state.baseUrl || lan || wan || location.origin
 }
 
 function send (obj) {
@@ -360,7 +390,23 @@ function forceReconnect (reason) {
   setTimeout(() => { if (state.wanted) openWs() }, 300)
 }
 
-window.addEventListener('online', () => forceReconnect('网络恢复'))
+// 网络切换（Wi-Fi ⇄ 4G / 内外网）时重新选路并重连
+async function handleNetworkChange (reason) {
+  if (!state.wanted) return
+  const base = await pickBase()
+  if (base && state.baseUrl && base !== state.baseUrl) {
+    console.log('[net] 切换线路:', state.baseUrl, '->', base)
+    state.baseUrl = base
+    reconnectNow()
+    return
+  }
+  if (base) state.baseUrl = base
+  const wsBad = !state.ws || state.ws.readyState !== WebSocket.OPEN
+  const pcBad = !state.pc || state.pc.connectionState === 'failed' || state.pc.connectionState === 'disconnected'
+  if (wsBad || pcBad) forceReconnect(reason)
+}
+
+window.addEventListener('online', () => handleNetworkChange('网络恢复'))
 window.addEventListener('offline', () => {
   if (state.wanted) {
     setNet('无网络', 'error')
@@ -370,10 +416,7 @@ window.addEventListener('offline', () => {
 
 if (navigator.connection && navigator.connection.addEventListener) {
   navigator.connection.addEventListener('change', () => {
-    if (!state.wanted) return
-    const wsBad = !state.ws || state.ws.readyState !== WebSocket.OPEN
-    const pcBad = !state.pc || state.pc.connectionState === 'failed' || state.pc.connectionState === 'disconnected'
-    if (wsBad || pcBad) forceReconnect('网络类型变化')
+    handleNetworkChange('网络类型变化')
   })
 }
 
@@ -502,7 +545,10 @@ const HAS_NATIVE_PCM = (() => {
 
 // 判断当前页面是否通过局域网地址访问（localhost / 内网 IP）
 function isPrivateHost () {
-  const h = location.hostname
+  let h = location.hostname
+  try {
+    if (state.baseUrl) h = new URL(state.baseUrl).hostname
+  } catch { /* ignore */ }
   return h === 'localhost' || h === '127.0.0.1' || h === '[::1]' ||
     /^10\./.test(h) || /^192\.168\./.test(h) ||
     /^172\.(1[6-9]|2\d|3[01])\./.test(h)
@@ -1046,7 +1092,7 @@ function startStats () {
 }
 
 // ---------- 连接 / 断开 ----------
-function connect (code) {
+async function connect (code) {
   const c = String(code || '').trim()
   if (!/^\d{6}$/.test(c)) {
     toast('请输入 6 位数字配对码')
@@ -1055,6 +1101,10 @@ function connect (code) {
   state.code = c
   state.wanted = true
   try { localStorage.setItem('pclink.code', c) } catch { /* ignore */ }
+
+  // 选路：内网可达优先内网，否则外网（扫码时两个地址都带过来了）
+  setStreamState('正在选择线路…')
+  try { state.baseUrl = await pickBase() } catch { state.baseUrl = state.baseUrl || location.origin }
   // 告诉原生：当前会话地址与配对码（息屏接管用）
   if (HAS_NATIVE_PCM) {
     try { window.PCLinkNative.setSessionInfo(wsUrl(), c) } catch { /* ignore */ }
@@ -1075,6 +1125,10 @@ function connect (code) {
 
 function stopAll (updateUrl = true) {
   state.wanted = false
+  // 主动断开：同时清除锁屏/通知栏媒体卡片
+  if (HAS_NATIVE_PCM) {
+    try { window.PCLinkNative.stopAndClear() } catch { /* ignore */ }
+  }
   if (state.retryTimer) {
     clearTimeout(state.retryTimer)
     state.retryTimer = null
@@ -1192,6 +1246,19 @@ function init () {
   const params = new URLSearchParams(location.search)
   const code = params.get('c') || ''
   el.codeInput.value = code.replace(/\D/g, '').slice(0, 6)
+
+  // 双节点：扫码 URL 同时携带 lan/wan，并持久化供下次直接使用
+  try {
+    const saved = JSON.parse(localStorage.getItem('pclink.nodes') || '{}')
+    if (saved.lan) state.nodes.lan = saved.lan
+    if (saved.wan) state.nodes.wan = saved.wan
+  } catch { /* ignore */ }
+  if (params.get('lan')) state.nodes.lan = params.get('lan')
+  if (params.get('wan')) state.nodes.wan = params.get('wan')
+  // 旧二维码没有双参数时，用当前来源捜平
+  if (!state.nodes.lan && isPrivateHost()) state.nodes.lan = location.origin
+  if (!state.nodes.wan && location.protocol === 'https:') state.nodes.wan = location.origin
+  try { localStorage.setItem('pclink.nodes', JSON.stringify(state.nodes)) } catch { /* ignore */ }
 
   // 扫码进入且已有配对码：仍需一次点击以解锁自动播放
   if (el.codeInput.value.length === 6) {

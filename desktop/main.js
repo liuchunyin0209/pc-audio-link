@@ -3,6 +3,7 @@
 const path = require('path')
 const fs = require('fs')
 const net = require('net')
+const http = require('http')
 const { spawn } = require('child_process')
 const { app, BrowserWindow, ipcMain, session, desktopCapturer, shell } = require('electron')
 const QRCode = require('qrcode')
@@ -14,6 +15,7 @@ const EMBEDDED = app.isPackaged
 let win = null
 let serverChild = null
 let tunnelChild = null
+let tunnelWatchTimer = null
 
 const bootstrap = {
   serverUrl: process.env.PCLINK_SERVER_URL || 'http://127.0.0.1:7801',
@@ -69,22 +71,7 @@ async function ensureEmbeddedServices () {
   }
 
   try {
-    const tunnelLib = require(path.join(process.resourcesPath, 'scripts', 'tunnel-lib.js'))
-    const result = await tunnelLib.startTunnel({ log: (t) => console.log(t) })
-    if (result.ok) {
-      tunnelChild = result.child
-      bootstrap.publicUrl = result.url
-      bootstrap.autostart = true
-
-      // 隧道意外断开时通知界面，避免旧二维码继续被使用
-      tunnelChild.on('exit', (code) => {
-        bootstrap.publicUrl = ''
-        if (win && !win.isDestroyed()) {
-          win.webContents.send('bootstrap-updated', { ...bootstrap, autostart: false, tunnelDown: true })
-        }
-        console.warn('[embedded] 隧道已断开，code=', code)
-      })
-    }
+    await startEmbeddedTunnel()
   } catch (err) {
     console.error('[embedded] 隧道启动失败:', err.message)
   }
@@ -92,6 +79,72 @@ async function ensureEmbeddedServices () {
   if (win && !win.isDestroyed()) {
     win.webContents.send('bootstrap-updated', bootstrap)
   }
+}
+
+/** 启动隧道并挂上退出/保活监测；返回 { ok, url } */
+async function startEmbeddedTunnel () {
+  const tunnelLib = require(path.join(process.resourcesPath, 'scripts', 'tunnel-lib.js'))
+  const result = await tunnelLib.startTunnel({ log: (t) => console.log(t) })
+  if (!result.ok) {
+    console.warn('[embedded] 隧道不可用:', result.error || result.provider || '')
+    return { ok: false }
+  }
+  tunnelChild = result.child
+  bootstrap.publicUrl = result.url
+  bootstrap.autostart = true
+
+  // 隧道意外断开时通知界面，避免旧二维码继续被使用
+  tunnelChild.on('exit', (code) => {
+    bootstrap.publicUrl = ''
+    stopTunnelWatchdog()
+    if (win && !win.isDestroyed()) {
+      win.webContents.send('bootstrap-updated', { ...bootstrap, autostart: false, tunnelDown: true })
+    }
+    console.warn('[embedded] 隧道已断开，code=', code)
+  })
+  startTunnelWatchdog()
+  return { ok: true, url: result.url }
+}
+
+/** cloudflared 自带 metrics：定期检查隧道是否仍“就绪”，避免外网二维码失效无提示 */
+function startTunnelWatchdog () {
+  stopTunnelWatchdog()
+  let fails = 0
+  tunnelWatchTimer = setInterval(() => {
+    if (!tunnelChild || tunnelChild.exitCode !== null) {
+      markTunnelDown()
+      return
+    }
+    const req = http.get('http://127.0.0.1:20241/ready', { timeout: 4000 }, (res) => {
+      let s = ''
+      res.on('data', (c) => { s += c })
+      res.on('end', () => {
+        if (res.statusCode === 200 && !/"readyConnections":0/.test(s)) {
+          fails = 0
+        } else if (++fails >= 2) {
+          markTunnelDown()
+        }
+      })
+    })
+    req.on('timeout', () => { req.destroy(); if (++fails >= 2) markTunnelDown() })
+    req.on('error', () => { if (++fails >= 2) markTunnelDown() })
+  }, 15000)
+}
+
+function stopTunnelWatchdog () {
+  if (tunnelWatchTimer) {
+    clearInterval(tunnelWatchTimer)
+    tunnelWatchTimer = null
+  }
+}
+
+function markTunnelDown () {
+  stopTunnelWatchdog()
+  bootstrap.publicUrl = ''
+  if (win && !win.isDestroyed()) {
+    win.webContents.send('bootstrap-updated', { ...bootstrap, autostart: false, tunnelDown: true })
+  }
+  console.warn('[embedded] 隧道保活探测失败，已标记外网节点失效')
 }
 
 function createWindow () {
@@ -170,6 +223,27 @@ app.whenReady().then(() => {
   // 一键启动（scripts/launch.js）或打包模式传入的启动参数
   ipcMain.handle('bootstrap', () => bootstrap)
 
+  // 首页「刷新外网节点」：重启内置隧道，获取新的公网地址
+  ipcMain.handle('restart-tunnel', async () => {
+    if (!EMBEDDED) return { ok: false, error: '仅打包版可用' }
+    stopTunnelWatchdog()
+    if (tunnelChild) {
+      try { tunnelChild.kill() } catch { /* ignore */ }
+      tunnelChild = null
+    }
+    bootstrap.publicUrl = ''
+    try {
+      const r = await startEmbeddedTunnel()
+      if (!r.ok) return { ok: false }
+      if (win && !win.isDestroyed()) {
+        win.webContents.send('bootstrap-updated', { ...bootstrap, autostart: false })
+      }
+      return { ok: true, url: r.url }
+    } catch (err) {
+      return { ok: false, error: err.message }
+    }
+  })
+
   createWindow()
 
   if (EMBEDDED) {
@@ -222,6 +296,7 @@ app.whenReady().then(() => {
 app.on('window-all-closed', () => { app.quit() })
 
 app.on('before-quit', () => {
+  stopTunnelWatchdog()
   for (const child of [serverChild, tunnelChild]) {
     try { if (child && !child.killed) child.kill() } catch { /* ignore */ }
   }

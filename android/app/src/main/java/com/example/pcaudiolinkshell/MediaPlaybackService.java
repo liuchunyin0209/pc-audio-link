@@ -5,6 +5,7 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.app.KeyguardManager;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -46,13 +47,21 @@ public class MediaPlaybackService extends Service {
         if (s != null) s.setPlaying(playing);
     }
 
+    /** 播放器主动关闭：清除锁屏/通知栏媒体卡片 */
+    public static void notifyStopped() {
+        MediaPlaybackService s = instance;
+        if (s != null) s.clearMediaSession();
+    }
+
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
     private AudioManager audioManager;
     private AudioFocusRequest focusRequest;
     private MediaSession mediaSession;
     private boolean playing = false;
+    private boolean mediaCardOn = true;
     private BroadcastReceiver screenReceiver;
+    private KeyguardManager keyguardManager;
 
     @Override
     public void onCreate() {
@@ -73,41 +82,60 @@ public class MediaPlaybackService extends Service {
         } catch (Exception ignored) { }
 
         audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+        keyguardManager = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
         requestAudioFocus();
         setupMediaSession();
         registerScreenReceiver();
     }
 
-    /** 息屏时把接收搬到原生（仅无损 PCM），亮屏时交还给网页 */
+    /** 息屏或锁屏时把接收搬到原生（仅无损 PCM），解锁/亮屏时交还网页 */
+    private boolean canTakeover() {
+        return PcmBridge.isTakeoverEnabled()
+            && "pcm".equals(PcmBridge.getCodec())
+            && PcmBridge.getWsUrl() != null
+            && PcmBridge.getCode() != null
+            && PcmPlayer.get().isRunning()
+            && !PcmPlayer.get().isPaused();
+    }
+
+    private void startTakeover(String reason) {
+        if (!canTakeover()) {
+            Log.i(TAG, reason + "：不满足接管条件（开关/编码/会话）");
+            return;
+        }
+        if (NativePcmClient.get().isActive()) return;
+        Log.i(TAG, reason + "：启动原生接管");
+        NativePcmClient.get().start(PcmBridge.getWsUrl(), PcmBridge.getCode());
+    }
+
+    private void stopTakeover(String reason) {
+        if (NativePcmClient.get().isActive()) {
+            Log.i(TAG, reason + "：结束原生接管，交还网页");
+            NativePcmClient.get().stop();
+        }
+    }
+
     private void registerScreenReceiver() {
         screenReceiver = new BroadcastReceiver() {
             @Override
             public void onReceive(Context context, Intent intent) {
                 String action = intent != null ? intent.getAction() : null;
                 if (Intent.ACTION_SCREEN_OFF.equals(action)) {
-                    boolean canTakeover = PcmBridge.isTakeoverEnabled()
-                        && "pcm".equals(PcmBridge.getCodec())
-                        && PcmBridge.getWsUrl() != null
-                        && PcmBridge.getCode() != null
-                        && PcmPlayer.get().isRunning()
-                        && !PcmPlayer.get().isPaused();
-                    if (canTakeover) {
-                        Log.i(TAG, "息屏：启动原生接管");
-                        NativePcmClient.get().start(PcmBridge.getWsUrl(), PcmBridge.getCode());
-                    } else {
-                        Log.i(TAG, "息屏：不满足接管条件（开关/编码/会话）");
-                    }
+                    startTakeover("息屏");
                 } else if (Intent.ACTION_SCREEN_ON.equals(action)) {
-                    if (NativePcmClient.get().isActive()) {
-                        Log.i(TAG, "亮屏：结束原生接管，交还网页");
-                        NativePcmClient.get().stop();
-                    }
+                    // 仅是锁屏（亮屏未解锁）时也要接管，否则 WebView 同样会被挂起
+                    boolean locked = keyguardManager != null && keyguardManager.isKeyguardLocked();
+                    if (locked) startTakeover("锁屏");
+                    else stopTakeover("亮屏");
+                } else if (Intent.ACTION_USER_PRESENT.equals(action)) {
+                    stopTakeover("解锁");
                 }
             }
         };
         IntentFilter filter = new IntentFilter();
         filter.addAction(Intent.ACTION_SCREEN_OFF);
         filter.addAction(Intent.ACTION_SCREEN_ON);
+        filter.addAction(Intent.ACTION_USER_PRESENT);
         registerReceiver(screenReceiver, filter);
     }
 
@@ -137,11 +165,12 @@ public class MediaPlaybackService extends Service {
                 @Override
                 public void onStop() {
                     PcmPlayer.get().stop();
-                    setPlaying(false);
+                    clearMediaSession();
                 }
             });
             mediaSession.setActive(true);
             setPlaying(false);
+            clearMediaSession();
         } catch (Exception e) {
             Log.w(TAG, "MediaSession 初始化失败: " + e.getMessage());
         }
@@ -186,10 +215,10 @@ public class MediaPlaybackService extends Service {
             }
         } else if (ACTION_STOP.equals(action)) {
             PcmPlayer.get().stop();
-            setPlaying(false);
+            clearMediaSession();
         }
         try {
-            startForeground(NOTIFY_ID, buildNotification(playing));
+            startForeground(NOTIFY_ID, buildNotification(playing, mediaCardOn));
         } catch (Exception e) {
             // Android 12+ 后台重启服务时可能被禁止前台化，避免崩溃循环
             Log.w(TAG, "startForeground 被拒: " + e.getMessage());
@@ -201,8 +230,10 @@ public class MediaPlaybackService extends Service {
 
     private void setPlaying(boolean p) {
         playing = p;
+        mediaCardOn = true;
         try {
             if (mediaSession != null) {
+                mediaSession.setActive(true);
                 int state = p ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED;
                 long actions = PlaybackState.ACTION_PLAY
                     | PlaybackState.ACTION_PAUSE
@@ -214,7 +245,23 @@ public class MediaPlaybackService extends Service {
                     .build());
             }
             NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-            if (nm != null) nm.notify(NOTIFY_ID, buildNotification(p));
+            if (nm != null) nm.notify(NOTIFY_ID, buildNotification(p, true));
+        } catch (Exception ignored) { }
+    }
+
+    /** 主动关闭播放：停用 MediaSession（锁屏卡片消失），通知退回普通前台提示 */
+    private void clearMediaSession() {
+        playing = false;
+        mediaCardOn = false;
+        try {
+            if (mediaSession != null) {
+                mediaSession.setActive(false);
+                mediaSession.setPlaybackState(new PlaybackState.Builder()
+                    .setState(PlaybackState.STATE_STOPPED, PlaybackState.PLAYBACK_POSITION_UNKNOWN, 0f)
+                    .build());
+            }
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) nm.notify(NOTIFY_ID, buildNotification(false, false));
         } catch (Exception ignored) { }
     }
 
@@ -225,7 +272,7 @@ public class MediaPlaybackService extends Service {
         return PendingIntent.getService(this, requestCode, i, flags);
     }
 
-    private Notification buildNotification(boolean isPlaying) {
+    private Notification buildNotification(boolean isPlaying, boolean mediaCard) {
         NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             NotificationChannel channel = new NotificationChannel(
@@ -248,12 +295,15 @@ public class MediaPlaybackService extends Service {
             : new Notification.Builder(this);
 
         builder.setContentTitle("电脑声音")
-            .setContentText(isPlaying ? "正在播放 · 蓝牙耳机" : "已暂停（息屏保持运行）")
+            .setContentText(mediaCard
+                ? (isPlaying ? "正在播放 · 蓝牙耳机" : "已暂停（息屏保持运行）")
+                : "已停止 · 可重新连接播放")
             .setSmallIcon(android.R.drawable.ic_media_play)
             .setContentIntent(content)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .setDeleteIntent(serviceIntent(ACTION_STOP, 3))
             .addAction(new Notification.Action.Builder(
                 Icon.createWithResource(this, isPlaying ? android.R.drawable.ic_media_pause : android.R.drawable.ic_media_play),
                 isPlaying ? "暂停" : "播放",
@@ -263,12 +313,20 @@ public class MediaPlaybackService extends Service {
                 "停止",
                 serviceIntent(ACTION_STOP, 2)).build());
 
-        if (mediaSession != null) {
+        if (mediaCard && mediaSession != null) {
             builder.setStyle(new Notification.MediaStyle()
                 .setMediaSession(mediaSession.getSessionToken())
                 .setShowActionsInCompactView(0));
         }
         return builder.build();
+    }
+
+    @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        // 用户从最近任务划掉 App：同步清除媒体卡片并结束服务
+        clearMediaSession();
+        stopSelf();
+        super.onTaskRemoved(rootIntent);
     }
 
     @Override

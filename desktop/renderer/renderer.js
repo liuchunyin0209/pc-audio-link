@@ -16,6 +16,7 @@ const el = {
   quality: $('#quality'),
   qualityHint: $('#qualityHint'),
   btnStart: $('#btnStart'),
+  btnRefreshTunnel: $('#btnRefreshTunnel'),
   setupHint: $('#setupHint'),
   roomCode: $('#roomCode'),
   qrImg: $('#qrImg'),
@@ -276,10 +277,24 @@ function fillQr (imgEl, urlEl, url) {
   }).catch(() => {})
 }
 
+function buildNodeUrl (base, code, lanUrl, wanUrl) {
+  if (!base) return ''
+  try {
+    const u = new URL(base)
+    u.searchParams.set('c', code)
+    if (lanUrl) u.searchParams.set('lan', String(lanUrl).replace(/\/+$/, ''))
+    if (wanUrl) u.searchParams.set('wan', String(wanUrl).replace(/\/+$/, ''))
+    return u.toString()
+  } catch {
+    return `${base}/?c=${code}`
+  }
+}
+
 function renderShareCard (code, { lanUrl, wanUrl }) {
   el.roomCode.textContent = code
-  fillQr(el.qrImg, el.joinUrl, lanUrl)
-  fillQr(el.qrImgWan, el.joinUrlWan, wanUrl)
+  // 两张二维码都携带 lan + wan + 配对码，手机端按当前网络自动选路
+  fillQr(el.qrImg, el.joinUrl, buildNodeUrl(lanUrl, code, lanUrl, wanUrl))
+  fillQr(el.qrImgWan, el.joinUrlWan, buildNodeUrl(wanUrl, code, lanUrl, wanUrl))
   el.lanBlock.classList.toggle('hidden', !lanUrl)
   el.wanBlock.classList.toggle('hidden', !wanUrl)
 
@@ -1152,6 +1167,33 @@ function init () {
   }).catch(() => {})
 
   el.btnStart.addEventListener('click', start)
+  
+  // 首页「刷新外网节点」：仅打包版可用
+  if (el.btnRefreshTunnel) {
+    if (!window.pclink || typeof window.pclink.restartTunnel !== 'function') {
+      el.btnRefreshTunnel.classList.add('hidden')
+    } else {
+      el.btnRefreshTunnel.addEventListener('click', async () => {
+        const old = el.btnRefreshTunnel.textContent
+        el.btnRefreshTunnel.disabled = true
+        el.btnRefreshTunnel.textContent = '获取中…'
+        el.setupHint.textContent = '正在重新获取外网节点…'
+        try {
+          const r = await window.pclink.restartTunnel()
+          if (r && r.ok) {
+            el.setupHint.textContent = '外网节点已更新，二维码将自动刷新。'
+          } else {
+            el.setupHint.textContent = '获取失败：' + ((r && r.error) || '请稍后重试')
+          }
+        } catch (err) {
+          el.setupHint.textContent = '获取失败：' + err.message
+        } finally {
+          el.btnRefreshTunnel.disabled = false
+          el.btnRefreshTunnel.textContent = old
+        }
+      })
+    }
+  }
   el.btnStop.addEventListener('click', stopAll)
   el.btnCopy.addEventListener('click', copyJoinUrl)
 
@@ -1177,14 +1219,20 @@ function handleBootstrap (info) {
     if (state.room) {
       state.joinUrl = state.lanUrl || ''
       renderShareCard(state.room.code, { lanUrl: state.lanUrl, wanUrl: '' })
-      el.liveHint.textContent = '公网隧道已断开：外网二维码失效，需重启程序才能恢复。'
+      el.liveHint.textContent = '公网隧道已断开：外网二维码失效，点「刷新外网节点」或重启程序恢复。'
+    } else {
+      el.setupHint.textContent = '公网隧道已断开或失效，点「刷新外网节点」重新获取。'
     }
     return
   }
 
   if (info.publicUrl) {
     el.publicUrl.value = info.publicUrl
-    if (!state.wanted) el.setupHint.textContent = '已自动填入公网地址，正在开始共享…'
+    if (!state.wanted) {
+      el.setupHint.textContent = info.autostart
+        ? '已自动填入公网地址，正在开始共享…'
+        : '外网节点已更新，二维码将自动刷新。'
+    }
     // 共享中隧道地址更新（比如重启后域名变化）：同步刷新二维码
     if (state.room) {
       const wanUrl = `${info.publicUrl.replace(/\/+$/, '')}/?c=${state.room.code}`

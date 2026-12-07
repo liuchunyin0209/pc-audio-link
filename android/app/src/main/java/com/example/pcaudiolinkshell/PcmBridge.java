@@ -55,6 +55,13 @@ public class PcmBridge {
         PcmPlayer.get().stop();
     }
 
+    /** 页面主动断开：停止播放并清除锁屏/通知栏媒体卡片 */
+    @JavascriptInterface
+    public void stopAndClear() {
+        PcmPlayer.get().stop();
+        MediaPlaybackService.notifyStopped();
+    }
+
     @JavascriptInterface
     public void postPcm(String base64) {
         try {
