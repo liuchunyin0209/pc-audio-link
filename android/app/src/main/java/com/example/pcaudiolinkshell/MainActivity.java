@@ -270,6 +270,26 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onStart() {
+        super.onStart();
+        // 回到前台：结束原生接管，网页自动重连
+        try {
+            MediaPlaybackService svc = MediaPlaybackService.getInstance();
+            if (svc != null) svc.handleAppForeground();
+        } catch (Exception ignored) { }
+    }
+
+    @Override
+    protected void onStop() {
+        // 切到其他应用/桌面：交给原生接管，避免 WebView 后台被冻结后断音
+        try {
+            MediaPlaybackService svc = MediaPlaybackService.getInstance();
+            if (svc != null) svc.handleAppBackground();
+        } catch (Exception ignored) { }
+        super.onStop();
+    }
+
+    @Override
     protected void onDestroy() {
         if (isFinishing()) {
             try { PcmPlayer.get().stop(); } catch (Exception ignored) { }

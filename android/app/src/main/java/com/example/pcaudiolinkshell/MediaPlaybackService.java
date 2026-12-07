@@ -117,6 +117,16 @@ public class MediaPlaybackService extends Service {
         }
     }
 
+    /** App 退到后台（切到其他应用/桌面）：与息屏同样接管，避免 WebView 被冻结导致断音 */
+    public void handleAppBackground() {
+        startTakeover("切到后台");
+    }
+
+    /** App 回到前台：交还网页，网页会自动重连 */
+    public void handleAppForeground() {
+        stopTakeover("回到前台");
+    }
+
     private void registerScreenReceiver() {
         screenReceiver = new BroadcastReceiver() {
             @Override
