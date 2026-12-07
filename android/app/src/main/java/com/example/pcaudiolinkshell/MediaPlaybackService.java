@@ -20,6 +20,8 @@ import android.media.session.PlaybackState;
 import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.IBinder;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.PowerManager;
 import android.util.Log;
 
@@ -123,10 +125,12 @@ public class MediaPlaybackService extends Service {
                 if (Intent.ACTION_SCREEN_OFF.equals(action)) {
                     startTakeover("息屏");
                 } else if (Intent.ACTION_SCREEN_ON.equals(action)) {
-                    // 仅是锁屏（亮屏未解锁）时也要接管，否则 WebView 同样会被挂起
-                    boolean locked = keyguardManager != null && keyguardManager.isKeyguardLocked();
-                    if (locked) startTakeover("锁屏");
-                    else stopTakeover("亮屏");
+                    // SCREEN_ON 时锁屏状态可能还没更新，延迟 700ms 再判断
+                    new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                        boolean locked = keyguardManager != null && keyguardManager.isKeyguardLocked();
+                        if (locked) startTakeover("锁屏");
+                        else stopTakeover("亮屏");
+                    }, 700);
                 } else if (Intent.ACTION_USER_PRESENT.equals(action)) {
                     stopTakeover("解锁");
                 }

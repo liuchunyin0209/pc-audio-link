@@ -420,6 +420,11 @@ if (navigator.connection && navigator.connection.addEventListener) {
   })
 }
 
+// 定时复核线路（部分系统不触发 connection change，兜底内/外网切换）
+setInterval(() => {
+  if (state.wanted) handleNetworkChange('定时选路')
+}, 30000)
+
 // ---------- 信令消息 ----------
 function handleMessage (msg) {
   switch (msg.t) {
