@@ -363,9 +363,7 @@ function openWs () {
     state.ws = null
     if (!state.wanted) return
     // 息屏原生接管中：服务端主动踢掉网页连接是预期行为，不要重连也不停原生播放
-    let nativeActive = false
-    try { nativeActive = !!(window.PCLinkNative && window.PCLinkNative.isTakeoverActive && window.PCLinkNative.isTakeoverActive()) } catch { /* ignore */ }
-    if (nativeActive) {
+    if (isNativeTakeoverActive()) {
       setNet('已断开', 'error')
       setStreamState('息屏原生接管中…', '声音由 App 后台直接播放')
       return
@@ -412,9 +410,7 @@ function scheduleReconnect () {
   if (state.retryTimer) return
   state.retryTimer = setTimeout(() => {
     state.retryTimer = null
-    try {
-      if (window.PCLinkNative && window.PCLinkNative.isTakeoverActive && window.PCLinkNative.isTakeoverActive()) return
-    } catch { /* ignore */ }
+    if (isNativeTakeoverActive()) return
     if (state.wanted) openWs()
   }, 2000)
 }
@@ -422,6 +418,7 @@ function scheduleReconnect () {
 // 网络切换（Wi-Fi ⇄ 4G）时立即重连，不等 TCP 超时
 function forceReconnect (reason) {
   if (!state.wanted) return
+  if (isNativeTakeoverActive()) return
   console.log('[net] 立即重连:', reason)
   if (state.retryTimer) {
     clearTimeout(state.retryTimer)
@@ -430,12 +427,18 @@ function forceReconnect (reason) {
   if (state.relay.active) stopRelayPlayback()
   closeWs()
   setStreamState('网络切换，正在重连…')
-  setTimeout(() => { if (state.wanted) openWs() }, 300)
+  setTimeout(() => { if (state.wanted && !isNativeTakeoverActive()) openWs() }, 300)
+}
+
+// 是否处于息屏原生接管中（此时网页不得重连/选路，否则会把原生踢掉）
+function isNativeTakeoverActive () {
+  try { return !!(window.PCLinkNative && window.PCLinkNative.isTakeoverActive && window.PCLinkNative.isTakeoverActive()) } catch { return false }
 }
 
 // 网络切换（Wi-Fi ⇄ 4G / 内外网）时重新选路并重连
 async function handleNetworkChange (reason) {
   if (!state.wanted) return
+  if (isNativeTakeoverActive()) return
   const base = await pickBase()
   if (base && state.baseUrl && base !== state.baseUrl) {
     console.log('[net] 切换线路:', state.baseUrl, '->', base)
@@ -494,9 +497,7 @@ function handleMessage (msg) {
 
     case 'peer-left':
       // 息屏原生接管中：旧网页连接被服务端替换是预期行为，不要拆原生播放
-      try {
-        if (window.PCLinkNative && window.PCLinkNative.isTakeoverActive && window.PCLinkNative.isTakeoverActive()) return
-      } catch { /* ignore */ }
+      if (isNativeTakeoverActive()) return
       setStreamState('电脑已断开', '在电脑端重新点击「开始共享」')
       setOrb('')
       teardownPeer()
@@ -522,12 +523,10 @@ function handleMessage (msg) {
       toast(msg.message || '发生错误')
       if (msg.code === 'room_not_found' || msg.code === 'room_expired' || msg.code === 'room_closed' || msg.code === 'replaced') {
         // 息屏接管时被服务端替换的是旧网页连接，不能因此停掉原生播放
-        try {
-          if (window.PCLinkNative && window.PCLinkNative.isTakeoverActive && window.PCLinkNative.isTakeoverActive()) {
-            setNet('已断开', 'error')
-            return
-          }
-        } catch { /* ignore */ }
+        if (isNativeTakeoverActive()) {
+          setNet('已断开', 'error')
+          return
+        }
         setNet('配对失败', 'error')
         setStreamState(msg.message)
         stopAll(false)

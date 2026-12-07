@@ -8,6 +8,9 @@ import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.PowerManager;
+import android.provider.Settings;
+import android.net.Uri;
 import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
@@ -115,12 +118,36 @@ public class MainActivity extends Activity {
         scan.setOnClickListener(v -> startScan());
         root.addView(scan, lp(0, 0));
 
+        Button battery = new Button(this);
+        battery.setText("电池优化：设为无限制（推荐）");
+        battery.setOnClickListener(v -> openBatterySettings());
+        root.addView(battery, lp(0, 0));
+
         setContentView(root);
         applySystemBarInsets(root);
 
         // 避免进入页面就自动弹键盘：默认聚焦到根布局，点输入框才弹
         root.setFocusableInTouchMode(true);
         root.requestFocus();
+    }
+
+    /** 申请忽略电池优化（部分厂商还需要在系统设置里将“省电策略”改为无限制） */
+    private void openBatterySettings() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+            if (pm != null && pm.isIgnoringBatteryOptimizations(getPackageName())) {
+                Toast.makeText(this, "已允许后台运行；如仍被杀，请在系统设置把省电策略设为“无限制”", Toast.LENGTH_LONG).show();
+            }
+            Intent i = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                Uri.parse("package:" + getPackageName()));
+            startActivity(i);
+        } catch (Exception e) {
+            try {
+                startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+            } catch (Exception e2) {
+                Toast.makeText(this, "无法打开电池优化设置，请手动在系统设置中配置", Toast.LENGTH_LONG).show();
+            }
+        }
     }
 
     /** 拉起扫码页（ZXing），扫码结果在 onActivityResult 里处理 */

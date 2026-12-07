@@ -39,6 +39,17 @@ public class PcmBridge {
         takeoverEnabled = enabled;
     }
 
+    /** 调试：立即触发/结束原生接管（用于验证息屏逻辑，不影响正式流程） */
+    @JavascriptInterface
+    public void debugStartTakeover() {
+        NativePcmClient.get().start(sessionWsUrl, sessionCode);
+    }
+
+    @JavascriptInterface
+    public void debugStopTakeover() {
+        NativePcmClient.get().stop();
+    }
+
     @JavascriptInterface
     public boolean isTakeoverActive() {
         return NativePcmClient.get().isActive();

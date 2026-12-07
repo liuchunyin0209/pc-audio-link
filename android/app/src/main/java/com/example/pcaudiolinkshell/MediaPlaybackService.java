@@ -327,7 +327,12 @@ public class MediaPlaybackService extends Service {
 
     @Override
     public void onTaskRemoved(Intent rootIntent) {
-        // 用户从最近任务划掉 App：同步清除媒体卡片并结束服务
+        // 正在播放时从最近任务划掉 App：保活继续播放（避免系统清理任务导致息屏断流）
+        if (PcmPlayer.get().isRunning()) {
+            Log.i(TAG, "任务被移除，但仍在播放，保持前台服务");
+            super.onTaskRemoved(rootIntent);
+            return;
+        }
         clearMediaSession();
         stopSelf();
         super.onTaskRemoved(rootIntent);

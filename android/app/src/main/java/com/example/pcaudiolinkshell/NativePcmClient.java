@@ -123,21 +123,20 @@ public final class NativePcmClient {
             public void onFailure(WebSocket webSocket, Throwable t, Response response) {
                 Log.w(TAG, "连接失败: " + t.getMessage());
                 if (!active) return;
-                if (retries++ >= 5) {
-                    Log.w(TAG, "重试次数用尽，放弃接管");
-                    stop();
-                    return;
-                }
-                handler.postDelayed(NativePcmClient.this::connect, 1000L * retries);
+                // 息屏期间无限重试（退避封顶 10s），隧道/网络恢复后自动续播
+                retries++;
+                long delay = Math.min(10000L, Math.max(1000L, 1000L * retries));
+                handler.postDelayed(NativePcmClient.this::connect, delay);
             }
 
             @Override
             public void onClosed(WebSocket webSocket, int code, String reason) {
                 Log.i(TAG, "连接关闭: " + code + " " + reason);
-                // 非本地主动关闭（服务端/网络原因）时尝试恢复
+                // 非本地主动关闭（服务端/网络原因）时继续重试
                 if (active) {
-                    if (retries++ >= 5) { stop(); return; }
-                    handler.postDelayed(NativePcmClient.this::connect, 1000L * retries);
+                    retries++;
+                    long delay = Math.min(10000L, Math.max(1000L, 1000L * retries));
+                    handler.postDelayed(NativePcmClient.this::connect, delay);
                 }
             }
         });

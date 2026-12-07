@@ -16,7 +16,8 @@ const TARGET = process.env.TUNNEL_TARGET || `http://localhost:${PORT}`
 const LOCAL_HOSTPORT = `127.0.0.1:${PORT}`
 
 const URL_PATTERNS = {
-  cloudflared: /https:\/\/[a-z0-9-]+\.trycloudflare\.com/i,
+  // 排除 api.trycloudflare.com（429 报错文本里会出现）
+  cloudflared: /https:\/\/(?!api\.)[a-z0-9-]+\.trycloudflare\.com/i,
   serveo: /https:\/\/[a-z0-9.-]+\.serveousercontent\.com/i,
   'localhost.run': /https:\/\/[a-z0-9]+\.(?:app\.)?lhr\.life/i
 }
@@ -128,6 +129,10 @@ function startProvider (name, { timeoutMs = 25000, log = console.log, echo = fal
       const text = String(buf)
       if (echo) process.stdout.write(text)
       output += text
+      // 明确限流时立即失败，尽快切换下一个供应商
+      if (!url && /429|too many requests|rate limit/i.test(output)) {
+        return finish({ ok: false, reason: '被供应商限流（429）' })
+      }
       if (!url) {
         const m = URL_PATTERNS[name].exec(output)
         if (m) {
@@ -156,7 +161,7 @@ function startProvider (name, { timeoutMs = 25000, log = console.log, echo = fal
 /**
  * 按顺序尝试多个供应商，返回第一个成功的。
  */
-async function startTunnel ({ order = ['cloudflared', 'serveo', 'localhost.run'], log = console.log, echo = false } = {}) {
+async function startTunnel ({ order = ['cloudflared', 'localhost.run', 'serveo'], log = console.log, echo = false } = {}) {
   for (const name of order) {
     if (!LABELS[name]) {
       log(`[tunnel] 跳过未知供应商: ${name}`)
