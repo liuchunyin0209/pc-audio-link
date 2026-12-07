@@ -58,6 +58,7 @@ const state = {
   // 双节点：局域网 / 外网地址，扫码时一并带入，可按网络自动切换
   nodes: { lan: '', wan: '' },
   baseUrl: '',
+  autoConnect: false,
   // 隧道中继播放（P2P 打不通时由电脑端切换过来）
   relay: { active: false, decoder: null, codec: 'opus', pcm: null, ctx: null, gain: null, nextTime: 0, bytes: 0, frames: 0, prevBytes: 0, prevTs: 0, ts: 0, extraBuffer: 0, underruns: 0, lastUnderrunAt: 0, via: 'ws' },
   // 无损 P2P 数据通道
@@ -264,11 +265,16 @@ function normalizeBase (v) {
   try { return new URL(v).origin } catch { return String(v).replace(/[?#].*$/, '').replace(/\/+$/, '') }
 }
 
-// 探测某个节点是否可达（超时 1.5s）
+// 探测某个节点是否可达（超时 1.5s；App 内优先用原生 TCP 探测，绕开 CORS/混合内容）
 function probeBase (base) {
   base = normalizeBase(base)
+  if (!base) return Promise.resolve(false)
+  if (HAS_NATIVE_PCM) {
+    try {
+      if (window.PCLinkNative.probeHost) return Promise.resolve(!!window.PCLinkNative.probeHost(base))
+    } catch { /* ignore */ }
+  }
   return new Promise((resolve) => {
-    if (!base) return resolve(false)
     let done = false
     const finish = (ok) => { if (!done) { done = true; resolve(ok) } }
     const timer = setTimeout(() => finish(false), 1500)
@@ -287,9 +293,25 @@ function probeBase (base) {
 async function pickBase () {
   const lan = normalizeBase(state.nodes && state.nodes.lan)
   const wan = normalizeBase(state.nodes && state.nodes.wan)
-  if (lan && await probeBase(lan)) return lan
-  if (wan && await probeBase(wan)) return wan
+  const type = (navigator.connection && navigator.connection.type) || ''
+  const order = (type === 'cellular') ? [wan, lan] : [lan, wan]
+  for (const base of order) {
+    if (base && await probeBase(base)) return base
+  }
   return normalizeBase(state.baseUrl) || lan || wan || location.origin
+}
+
+// 整页跳转到目标节点（用于 https ↔ http 切换，避开混合内容拦截）
+function redirectToNode (base) {
+  try {
+    const u = new URL(normalizeBase(base))
+    u.searchParams.set('c', state.code)
+    if (state.nodes.lan) u.searchParams.set('lan', state.nodes.lan)
+    if (state.nodes.wan) u.searchParams.set('wan', state.nodes.wan)
+    u.searchParams.set('auto', '1')
+    console.log('[net] 跳转到节点:', u.toString())
+    location.replace(u.toString())
+  } catch { /* ignore */ }
 }
 
 function send (obj) {
@@ -417,6 +439,11 @@ async function handleNetworkChange (reason) {
   const base = await pickBase()
   if (base && state.baseUrl && base !== state.baseUrl) {
     console.log('[net] 切换线路:', state.baseUrl, '->', base)
+    // 从 https 外网页面切到 http 内网：整页跳转，避免 ws:// 混合内容被拦
+    if (location.protocol === 'https:' && base.startsWith('http:')) {
+      redirectToNode(base)
+      return
+    }
     state.baseUrl = base
     reconnectNow()
     return
@@ -1129,8 +1156,14 @@ async function connect (code) {
   try { localStorage.setItem('pclink.code', c) } catch { /* ignore */ }
 
   // 选路：内网可达优先内网，否则外网（扫码时两个地址都带过来了）
-  setStreamState('正在选择线路…')
-  try { state.baseUrl = await pickBase() } catch { state.baseUrl = state.baseUrl || location.origin }
+  if (state.autoConnect) {
+    // 自动切换后的页面：直接用当前来源，避免重复探测
+    state.autoConnect = false
+    state.baseUrl = normalizeBase(location.origin)
+  } else {
+    setStreamState('正在选择线路…')
+    try { state.baseUrl = await pickBase() } catch { state.baseUrl = state.baseUrl || location.origin }
+  }
   // 告诉原生：当前会话地址与配对码（息屏接管用）
   if (HAS_NATIVE_PCM) {
     try { window.PCLinkNative.setSessionInfo(wsUrl(), c) } catch { /* ignore */ }
@@ -1281,6 +1314,7 @@ function init () {
   } catch { /* ignore */ }
   if (params.get('lan')) state.nodes.lan = normalizeBase(params.get('lan'))
   if (params.get('wan')) state.nodes.wan = normalizeBase(params.get('wan'))
+  if (params.get('auto') === '1') state.autoConnect = true
   // 旧二维码没有双参数时，用当前来源捜平
   if (!state.nodes.lan && isPrivateHost()) state.nodes.lan = location.origin
   if (!state.nodes.wan && location.protocol === 'https:') state.nodes.wan = location.origin
@@ -1289,6 +1323,11 @@ function init () {
   // 扫码进入且已有配对码：仍需一次点击以解锁自动播放
   if (el.codeInput.value.length === 6) {
     el.btnConnect.textContent = '连接电脑（配对码已填好）'
+  }
+
+  // 自动切换节点后免再点一次（native 下无需手势；浏览器会自动重连）
+  if (state.autoConnect && el.codeInput.value.length === 6) {
+    setTimeout(() => { if (!state.wanted) connect(el.codeInput.value) }, 300)
   }
 
   if ('serviceWorker' in navigator && location.protocol === 'https:') {

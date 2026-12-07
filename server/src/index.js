@@ -135,7 +135,20 @@ app.use((req, res, next) => {
     res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS')
     res.setHeader('Cache-Control', 'no-store')
   }
-  if (req.method === 'OPTIONS') return res.sendStatus(204)
+  if (req.method === 'OPTIONS' && req.path.startsWith('/api/')) return res.sendStatus(204)
+  next()
+})
+
+app.use((req, res, next) => {
+  // 手机端需要跨域探测各节点是否可达（/healthz）
+  if (req.path === '/healthz') {
+    res.setHeader('Access-Control-Allow-Origin', '*')
+    res.setHeader('Access-Control-Allow-Methods', 'GET,OPTIONS')
+    res.setHeader('Access-Control-Allow-Headers', '*')
+    // Chrome 的 Private Network Access：公网页面探测内网地址需要这个头
+    res.setHeader('Access-Control-Allow-Private-Network', 'true')
+    if (req.method === 'OPTIONS') return res.sendStatus(204)
+  }
   next()
 })
 

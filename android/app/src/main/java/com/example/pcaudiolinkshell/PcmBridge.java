@@ -3,6 +3,10 @@ package com.example.pcaudiolinkshell;
 import android.util.Base64;
 import android.webkit.JavascriptInterface;
 
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.net.URL;
+
 /**
  * 暴露给网页的原生 PCM 桥：网页把 int16 裸数据 base64 后 postPcm，由 AudioTrack 直接播放。
  */
@@ -38,6 +42,27 @@ public class PcmBridge {
     @JavascriptInterface
     public boolean isTakeoverActive() {
         return NativePcmClient.get().isActive();
+    }
+
+    /** 原生 TCP 探测节点是否可达（绕开 CORS/混合内容限制），供网络切换选路 */
+    @JavascriptInterface
+    public boolean probeHost(String baseUrl) {
+        try {
+            URL u = new URL(baseUrl);
+            String host = u.getHost();
+            int port = u.getPort();
+            if (port < 0) port = "https".equals(u.getProtocol()) ? 443 : 80;
+            if (port <= 0) port = 80;
+            Socket s = new Socket();
+            try {
+                s.connect(new InetSocketAddress(host, port), 900);
+                return true;
+            } finally {
+                try { s.close(); } catch (Exception ignored) { }
+            }
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     @JavascriptInterface
