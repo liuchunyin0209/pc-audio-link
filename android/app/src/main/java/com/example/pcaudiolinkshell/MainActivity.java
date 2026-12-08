@@ -326,15 +326,45 @@ public class MainActivity extends Activity {
         battery.setOnClickListener(v -> openBatterySettings());
         root.addView(battery, lp(0, 2));
 
-        TextView footer = textView("扫码后会自动记住内网 / 外网节点，下次可一键重载", 0xFF5A6178, 11, false);
-        footer.setGravity(Gravity.CENTER);
-        footer.setPadding(0, dp(14), 0, 0);
-        root.addView(footer, lp(0, 0));
+        root.addView(sectionLabel("使用说明", "", C_MUTED), lp(0, 22));
+        root.addView(infoCard(new String[]{
+            "手机先连好蓝牙耳机，确认媒体音频走耳机",
+            "电脑端保持运行，配对码 12 小时内有效",
+            "离开内网或隧道变化时，在本页选择节点即可恢复",
+            "长按播放页可随时修改电脑地址"
+        }), lp(0, 10));
+
+        String ver = "";
+        try { ver = getPackageManager().getPackageInfo(getPackageName(), 0).versionName; } catch (Exception ignored) { }
+        TextView build = textView("PC Audio Link v" + (ver == null ? "" : ver) + " · 原生壳", 0xFF4E5670, 11, false);
+        build.setGravity(Gravity.CENTER);
+        build.setPadding(0, dp(22), 0, dp(6));
+        root.addView(build, lp(0, 0));
 
         setContentView(scroll);
         applySystemBarInsets(scroll);
         scroll.setFocusableInTouchMode(true);
         scroll.requestFocus();
+    }
+
+    private LinearLayout infoCard(String[] lines) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(16), dp(14), dp(16), dp(15));
+        card.setBackground(rounded(0xFF141C2E, 14, 0x1AFFFFFF, 1));
+        for (int i = 0; i < lines.length; i++) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            TextView dot = textView("·", 0xFF35D0BA, 15, true);
+            dot.setPadding(0, 0, dp(8), 0);
+            row.addView(dot);
+            TextView text = textView(lines[i], 0xFFB7C0D8, 13, false);
+            text.setLineSpacing(dp(2), 1f);
+            row.addView(text, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            LinearLayout.LayoutParams rowLp = lp(0, i == lines.length - 1 ? 0 : 9);
+            card.addView(row, rowLp);
+        }
+        return card;
     }
 
     private TextView textView(String text, int color, float sizeSp, boolean bold) {
