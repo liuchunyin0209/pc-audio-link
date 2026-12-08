@@ -32,7 +32,15 @@
 
 - **媒体音频优先走 P2P**：WebRTC 直连，连不通时自动切「隧道中继」（音频经信令隧道转发），保证手机用 4G/5G 也能出声；
 - 手机端只接收音频、不采集麦克风，所以没有回声问题；
-- 手机端是网页 PWA，可「添加到主屏幕」，无需安装 APK。
+- 手机端可只用网页 PWA（免安装）；推荐使用 Android App，支持息屏 / 锁屏 / 切后台继续播放。
+
+## 下载
+
+- 最新 Release：<https://github.com/liuchunyin0209/pc-audio-link/releases/latest>
+- Windows 桌面端：`PC-Audio-Link-win32-x64.zip`（解压后双击 `PCAudioLink.exe`，内置信令服务与隧道）
+- 安卓 App：`PC-Audio-Link-debug.apk`（debug 签名，Android 7.0+）
+
+> 仓库当前为私有：Release 下载需要仓库协作者权限；如需对外分发，可将仓库改为公开或使用其他发布渠道。
 
 ## 目录结构
 
