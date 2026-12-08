@@ -5,7 +5,12 @@ import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
 import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.PowerManager;
@@ -25,6 +30,7 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -107,7 +113,7 @@ public class MainActivity extends Activity {
     }
 
     /** 原生首页：保存的节点选择 + 扫码 + 手动输入（上次节点不可达时不再白屏） */
-    private void showNativeHome(String note) {
+    private void showNativeHomeLegacy(String note) {
         disposeWebView();
         fallbackShown = true;
 
@@ -215,6 +221,184 @@ public class MainActivity extends Activity {
         applySystemBarInsets(scroll);
         scroll.setFocusableInTouchMode(true);
         scroll.requestFocus();
+    }
+
+    /** 原生首页（深色卡片风格） */
+    private void showNativeHome(String note) {
+        disposeWebView();
+        fallbackShown = true;
+
+        final int C_BG = 0xFF080B16;
+        final int C_SURFACE = 0xFF141C2E;
+        final int C_FIELD = 0xFF0F1626;
+        final int C_TEXT = 0xFFEEF2FF;
+        final int C_MUTED = 0xFF8B93AD;
+        final int C_ACCENT = 0xFF35D0BA;
+        final int C_BLUE = 0xFF4C8DFF;
+        final int C_PURPLE = 0xFFA78BFA;
+        final int C_WARN = 0xFFFFB86B;
+
+        String code = prefs().getString(KEY_CODE, "");
+        String lan = prefs().getString(KEY_LAN, "");
+        String wan = prefs().getString(KEY_WAN, "");
+        String last = prefs().getString(KEY_URL, "");
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setBackgroundColor(C_BG);
+        scroll.setFillViewport(true);
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(20), dp(18), dp(20), dp(28));
+        scroll.addView(root, new ScrollView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // 顶部：图标 + 标题
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        ImageView icon = new ImageView(this);
+        icon.setImageResource(R.mipmap.ic_app);
+        LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(44), dp(44));
+        iconLp.rightMargin = dp(12);
+        header.addView(icon, iconLp);
+        LinearLayout titles = new LinearLayout(this);
+        titles.setOrientation(LinearLayout.VERTICAL);
+        titles.addView(textView("PC Audio Link", C_TEXT, 21, true));
+        TextView sub = textView("电脑声音 · 蓝牙耳机", C_MUTED, 12, false);
+        sub.setPadding(0, dp(2), 0, 0);
+        titles.addView(sub);
+        header.addView(titles, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        root.addView(header, lp(0, 4));
+
+        if (note != null && !note.isEmpty()) {
+            TextView warn = textView(note, C_WARN, 13, false);
+            warn.setPadding(dp(14), dp(12), dp(14), dp(12));
+            warn.setBackground(rounded(0xFF2A1B10, 12, 0x55FFB86B, 1));
+            root.addView(warn, lp(0, 16));
+        }
+
+        boolean hasNodes = code != null && !code.isEmpty() && ((lan != null && !lan.isEmpty()) || (wan != null && !wan.isEmpty()));
+        if (hasNodes) {
+            root.addView(sectionLabel("已保存节点", "配对码 " + code, C_MUTED), lp(0, 10));
+            if (last != null && !last.isEmpty()) {
+                root.addView(nodeCard("上次使用", hostOf(last), C_BLUE, () -> loadWithProbe(last)), lp(0, 8));
+            }
+            if (lan != null && !lan.isEmpty()) {
+                root.addView(nodeCard("内网节点", hostOf(lan), C_ACCENT, () -> loadNode(lan)), lp(0, 8));
+            }
+            if (wan != null && !wan.isEmpty()) {
+                root.addView(nodeCard("外网节点", hostOf(wan), C_PURPLE, () -> loadNode(wan)), lp(0, 8));
+            }
+        }
+
+        root.addView(sectionLabel("手动输入地址", "可带 ?c= 配对码", C_MUTED), lp(0, 14));
+        EditText input = new EditText(this);
+        input.setHint("http://192.168.1.10:7801");
+        input.setText(last != null ? last : "");
+        input.setTextColor(C_TEXT);
+        input.setHintTextColor(0xFF5A6178);
+        input.setTextSize(14);
+        input.setSingleLine(true);
+        input.setInputType(InputType.TYPE_TEXT_VARIATION_URI);
+        input.setPadding(dp(14), dp(13), dp(14), dp(13));
+        input.setBackground(rounded(C_FIELD, 12, 0x22FFFFFF, 1));
+        root.addView(input, lp(0, 10));
+
+        TextView connect = actionButton("连接", gradient(C_ACCENT, C_BLUE), 0xFF06121F, true);
+        connect.setOnClickListener(v -> {
+            String text = input.getText().toString().trim();
+            if (text.isEmpty()) {
+                Toast.makeText(this, "请输入电脑地址", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            if (!text.startsWith("http://") && !text.startsWith("https://")) text = "http://" + text;
+            prefs().edit().putString(KEY_URL, text).apply();
+            loadWithProbe(text);
+        });
+        root.addView(connect, lp(0, 10));
+
+        TextView scan = actionButton("扫码连接", rounded(C_FIELD, 14, 0x33FFFFFF, 1), 0xFF7DD3FC, false);
+        scan.setOnClickListener(v -> startScan());
+        root.addView(scan, lp(0, 10));
+
+        TextView battery = textView("电池优化：设为无限制（推荐）", 0xFF6F7891, 13, false);
+        battery.setGravity(Gravity.CENTER);
+        battery.setPadding(dp(8), dp(12), dp(8), dp(12));
+        battery.setOnClickListener(v -> openBatterySettings());
+        root.addView(battery, lp(0, 2));
+
+        TextView footer = textView("扫码后会自动记住内网 / 外网节点，下次可一键重载", 0xFF5A6178, 11, false);
+        footer.setGravity(Gravity.CENTER);
+        footer.setPadding(0, dp(14), 0, 0);
+        root.addView(footer, lp(0, 0));
+
+        setContentView(scroll);
+        applySystemBarInsets(scroll);
+        scroll.setFocusableInTouchMode(true);
+        scroll.requestFocus();
+    }
+
+    private TextView textView(String text, int color, float sizeSp, boolean bold) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextColor(color);
+        tv.setTextSize(sizeSp);
+        if (bold) tv.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        return tv;
+    }
+
+    private TextView sectionLabel(String left, String right, int color) {
+        TextView tv = new TextView(this);
+        tv.setText(left + (right == null || right.isEmpty() ? "" : "　·　" + right));
+        tv.setTextColor(color);
+        tv.setTextSize(12);
+        tv.setLetterSpacing(0.04f);
+        return tv;
+    }
+
+    private TextView actionButton(String label, Drawable bg, int fg, boolean bold) {
+        TextView tv = textView(label, fg, 15, bold);
+        tv.setGravity(Gravity.CENTER);
+        tv.setPadding(dp(16), dp(14), dp(16), dp(14));
+        tv.setBackground(bg);
+        tv.setClickable(true);
+        tv.setFocusable(true);
+        return tv;
+    }
+
+    private LinearLayout nodeCard(String kind, String host, int kindColor, Runnable onClick) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(16), dp(12), dp(16), dp(13));
+        card.setBackground(rippleRound(0xFF141C2E, 14));
+        card.setClickable(true);
+        card.setFocusable(true);
+        card.setOnClickListener(v -> onClick.run());
+
+        TextView k = textView(kind + "　›", kindColor, 11, true);
+        k.setLetterSpacing(0.05f);
+        card.addView(k);
+        TextView h = textView(host, 0xFFEEF2FF, 14, false);
+        h.setPadding(0, dp(3), 0, 0);
+        card.addView(h);
+        return card;
+    }
+
+    private Drawable rounded(int fill, int radiusDp, int strokeColor, int strokeDp) {
+        GradientDrawable g = new GradientDrawable();
+        g.setColor(fill);
+        g.setCornerRadius(dp(radiusDp));
+        if (strokeColor != 0) g.setStroke(dp(strokeDp), strokeColor);
+        return g;
+    }
+
+    private Drawable rippleRound(int fill, int radiusDp) {
+        return new RippleDrawable(ColorStateList.valueOf(0x33FFFFFF), rounded(fill, radiusDp, 0, 0), rounded(0x33FFFFFF, radiusDp, 0, 0));
+    }
+
+    private Drawable gradient(int from, int to) {
+        GradientDrawable g = new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, new int[]{from, to});
+        g.setCornerRadius(dp(14));
+        return g;
     }
 
     private String hostOf(String url) {
