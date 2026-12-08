@@ -12,6 +12,8 @@ const el = {
   viewStream: $('#viewStream'),
   codeInput: $('#codeInput'),
   btnConnect: $('#btnConnect'),
+  btnScanConnect: $('#btnScanConnect'),
+  btnScan: $('#btnScan'),
   btnToneConnect: $('#btnToneConnect'),
   btnTone: $('#btnTone'),
   btnReconnect: $('#btnReconnect'),
@@ -1166,6 +1168,7 @@ async function connect (code) {
   // 告诉原生：当前会话地址与配对码（息屏接管用）
   if (HAS_NATIVE_PCM) {
     try { window.PCLinkNative.setSessionInfo(wsUrl(), c) } catch { /* ignore */ }
+    try { window.PCLinkNative.setNodes(state.nodes.lan || '', state.nodes.wan || '', c) } catch { /* ignore */ }
   }
 
   const url = new URL(location.href)
@@ -1259,8 +1262,26 @@ if (HAS_NATIVE_PCM) {
       try { localStorage.setItem('pclink.takeover', v ? '1' : '0') } catch { /* ignore */ }
       try { window.PCLinkNative.setTakeoverEnabled(v) } catch { /* ignore */ }
     })
+    // App 内提供原生扫码入口
+    if (window.PCLinkNative.scanQr) {
+      el.btnScanConnect.classList.remove('hidden')
+      el.btnScan.classList.remove('hidden')
+    }
   } catch { /* ignore */ }
 }
+
+function scanNative () {
+  try {
+    if (window.PCLinkNative && window.PCLinkNative.scanQr) {
+      window.PCLinkNative.scanQr()
+      return true
+    }
+  } catch { /* ignore */ }
+  return false
+}
+
+el.btnScanConnect.addEventListener('click', () => { if (!scanNative()) toast('仅 App 内支持扫码') })
+el.btnScan.addEventListener('click', () => { if (!scanNative()) toast('仅 App 内支持扫码') })
 
 function setupMediaSession () {
   if (!('mediaSession' in navigator)) return
@@ -1318,6 +1339,10 @@ function init () {
   if (!state.nodes.lan && isPrivateHost()) state.nodes.lan = location.origin
   if (!state.nodes.wan && location.protocol === 'https:') state.nodes.wan = location.origin
   try { localStorage.setItem('pclink.nodes', JSON.stringify(state.nodes)) } catch { /* ignore */ }
+  // 告诉原生：保存内网/外网节点与配对码，供原生首页一键重载
+  if (HAS_NATIVE_PCM) {
+    try { window.PCLinkNative.setNodes(state.nodes.lan || '', state.nodes.wan || '', code) } catch { /* ignore */ }
+  }
 
   // 扫码进入且已有配对码：仍需一次点击以解锁自动播放
   if (el.codeInput.value.length === 6) {

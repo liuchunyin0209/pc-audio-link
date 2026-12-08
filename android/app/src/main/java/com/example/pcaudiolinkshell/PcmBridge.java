@@ -1,5 +1,6 @@
 package com.example.pcaudiolinkshell;
 
+import android.app.Activity;
 import android.util.Base64;
 import android.webkit.JavascriptInterface;
 
@@ -11,6 +12,12 @@ import java.net.URL;
  * 暴露给网页的原生 PCM 桥：网页把 int16 裸数据 base64 后 postPcm，由 AudioTrack 直接播放。
  */
 public class PcmBridge {
+
+    private final Activity activity;
+
+    public PcmBridge(Activity activity) {
+        this.activity = activity;
+    }
 
     // 息屏接管所需会话信息（由网页在连接/PCM 初始化时写入）
     private static volatile String sessionWsUrl = null;
@@ -37,6 +44,28 @@ public class PcmBridge {
     @JavascriptInterface
     public void setTakeoverEnabled(boolean enabled) {
         takeoverEnabled = enabled;
+    }
+
+    /** 网页上报保存的节点（内网/外网/配对码），供原生首页一键重载 */
+    @JavascriptInterface
+    public void setNodes(String lan, String wan, String code) {
+        if (activity == null) return;
+        activity.getSharedPreferences("pcaudio", android.content.Context.MODE_PRIVATE)
+            .edit()
+            .putString("lan", lan == null ? "" : lan)
+            .putString("wan", wan == null ? "" : wan)
+            .putString("code", code == null ? "" : code)
+            .apply();
+    }
+
+    /** 页面内“扫码”按钮：调起原生扫码页 */
+    @JavascriptInterface
+    public void scanQr() {
+        if (!(activity instanceof MainActivity)) return;
+        final MainActivity main = (MainActivity) activity;
+        main.runOnUiThread(() -> {
+            try { main.startScan(); } catch (Exception ignored) { }
+        });
     }
 
     /** 调试：立即触发/结束原生接管（用于验证息屏逻辑，不影响正式流程） */

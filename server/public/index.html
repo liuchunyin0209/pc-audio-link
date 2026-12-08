@@ -34,6 +34,7 @@
         <input id="codeInput" class="code-input" type="tel" inputmode="numeric" pattern="[0-9]*"
                maxlength="6" autocomplete="one-time-code" placeholder="000000">
         <button id="btnConnect" class="btn primary">连接电脑</button>
+        <button id="btnScanConnect" class="btn ghost hidden">扫码连接</button>
         <p class="hint" id="connectHint">在电脑端点击「开始共享」后，输入屏幕上显示的 6 位配对码，或直接扫码。</p>
       </div>
 
@@ -89,6 +90,7 @@
         </label>
         <div class="row gap">
           <button id="btnTone" class="btn ghost">测试耳机</button>
+          <button id="btnScan" class="btn ghost hidden">扫码</button>
           <button id="btnReconnect" class="btn ghost">重新连接</button>
           <button id="btnDisconnect" class="btn ghost danger">断开</button>
         </div>

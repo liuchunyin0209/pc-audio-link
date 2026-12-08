@@ -17,17 +17,25 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.webkit.WebChromeClient;
+import android.webkit.WebResourceError;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
 import com.google.zxing.integration.android.IntentIntegrator;
 import com.google.zxing.integration.android.IntentResult;
+
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.net.URL;
 
 /**
  * PC Audio Link 原生壳：
@@ -39,8 +47,12 @@ public class MainActivity extends Activity {
 
     private static final String PREFS = "pcaudio";
     private static final String KEY_URL = "url";
+    static final String KEY_CODE = "code";
+    static final String KEY_LAN = "lan";
+    static final String KEY_WAN = "wan";
 
     private WebView webView = null;
+    private boolean fallbackShown = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -57,9 +69,36 @@ public class MainActivity extends Activity {
 
         String url = prefs().getString(KEY_URL, "");
         if (url == null || url.trim().isEmpty()) {
-            showSetupUI();
-        } else {
-            loadPlayer(url.trim());
+            showNativeHome(null);
+            return;
+        }
+        // 先探测上次节点是否可达：不可达就直接回原生首页，避免白屏
+        final String lastUrl = url.trim();
+        new Thread(() -> {
+            boolean ok = probeUrl(lastUrl);
+            runOnUiThread(() -> {
+                if (ok) loadPlayer(lastUrl);
+                else showNativeHome("上次节点不可达（可能已离开内网/隧道已变），请选择节点或扫码");
+            });
+        }).start();
+    }
+
+    /** TCP 探测节点是否可达（800ms） */
+    private boolean probeUrl (String url) {
+        try {
+            URL u = new URL(url);
+            String host = u.getHost();
+            int port = u.getPort();
+            if (port < 0) port = "https".equals(u.getProtocol()) ? 443 : 80;
+            Socket s = new Socket();
+            try {
+                s.connect(new InetSocketAddress(host, port), 800);
+                return true;
+            } finally {
+                try { s.close(); } catch (Exception ignored) { }
+            }
+        } catch (Exception e) {
+            return false;
         }
     }
 
@@ -67,35 +106,84 @@ public class MainActivity extends Activity {
         return getSharedPreferences(PREFS, MODE_PRIVATE);
     }
 
-    /** 首次使用：输入电脑地址 */
-    private void showSetupUI() {
+    /** 原生首页：保存的节点选择 + 扫码 + 手动输入（上次节点不可达时不再白屏） */
+    private void showNativeHome(String note) {
+        disposeWebView();
+        fallbackShown = true;
+
+        String code = prefs().getString(KEY_CODE, "");
+        String lan = prefs().getString(KEY_LAN, "");
+        String wan = prefs().getString(KEY_WAN, "");
+        String last = prefs().getString(KEY_URL, "");
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setBackgroundColor(Color.parseColor("#080B16"));
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setGravity(Gravity.CENTER);
-        root.setPadding(dp(28), dp(28), dp(28), dp(28));
-        root.setBackgroundColor(Color.parseColor("#080B16"));
+        root.setGravity(Gravity.CENTER_HORIZONTAL);
+        root.setPadding(dp(24), dp(24), dp(24), dp(24));
+        scroll.addView(root);
 
         TextView title = new TextView(this);
         title.setText("PC Audio Link");
         title.setTextColor(Color.parseColor("#EEF2FF"));
         title.setTextSize(26);
         title.setGravity(Gravity.CENTER);
-        root.addView(title, lp(0, 24));
+        root.addView(title, lp(0, 16));
+
+        if (note != null && !note.isEmpty()) {
+            TextView warn = new TextView(this);
+            warn.setText(note);
+            warn.setTextColor(Color.parseColor("#FFB86B"));
+            warn.setTextSize(14);
+            warn.setGravity(Gravity.CENTER);
+            root.addView(warn, lp(0, 18));
+        }
+
+        // 已保存的节点：一键重载（内网/外网），无需重新扫码
+        if (code != null && !code.isEmpty() && (lan != null && !lan.isEmpty() || wan != null && !wan.isEmpty())) {
+            TextView saved = new TextView(this);
+            saved.setText("已保存节点（配对码 " + code + "）");
+            saved.setTextColor(Color.parseColor("#8B93AD"));
+            saved.setTextSize(13);
+            saved.setGravity(Gravity.CENTER);
+            root.addView(saved, lp(0, 10));
+
+            if (last != null && !last.isEmpty()) {
+                Button again = new Button(this);
+                again.setText("重载上次节点：" + hostOf(last));
+                again.setOnClickListener(v -> loadWithProbe(last));
+                root.addView(again, lp(0, 0));
+            }
+            if (lan != null && !lan.isEmpty()) {
+                Button bLan = new Button(this);
+                bLan.setText("内网节点：" + hostOf(lan));
+                bLan.setOnClickListener(v -> loadNode(lan));
+                root.addView(bLan, lp(0, 0));
+            }
+            if (wan != null && !wan.isEmpty()) {
+                Button bWan = new Button(this);
+                bWan.setText("外网节点：" + hostOf(wan));
+                bWan.setOnClickListener(v -> loadNode(wan));
+                root.addView(bWan, lp(0, 0));
+            }
+        }
 
         TextView hint = new TextView(this);
-        hint.setText("输入电脑端显示的访问地址\n例如 http://192.168.1.10:7801\n（手机需与电脑在同一 Wi-Fi）");
+        hint.setText("手动输入电脑端显示的地址（可带 ?c= 配对码）");
         hint.setTextColor(Color.parseColor("#8B93AD"));
-        hint.setTextSize(14);
+        hint.setTextSize(13);
         hint.setGravity(Gravity.CENTER);
-        root.addView(hint, lp(0, 28));
+        root.addView(hint, lp(0, 12));
 
         EditText input = new EditText(this);
         input.setHint("http://192.168.1.10:7801");
+        input.setText(last != null ? last : "");
         input.setTextColor(Color.parseColor("#EEF2FF"));
         input.setHintTextColor(Color.parseColor("#5A6178"));
         input.setInputType(InputType.TYPE_TEXT_VARIATION_URI);
         input.setSingleLine(true);
-        root.addView(input, lp(0, 20));
+        root.addView(input, lp(0, 12));
 
         Button connect = new Button(this);
         connect.setText("连接");
@@ -109,7 +197,7 @@ public class MainActivity extends Activity {
                 text = "http://" + text;
             }
             prefs().edit().putString(KEY_URL, text).apply();
-            loadPlayer(text);
+            loadWithProbe(text);
         });
         root.addView(connect, lp(0, 0));
 
@@ -123,12 +211,46 @@ public class MainActivity extends Activity {
         battery.setOnClickListener(v -> openBatterySettings());
         root.addView(battery, lp(0, 0));
 
-        setContentView(root);
-        applySystemBarInsets(root);
+        setContentView(scroll);
+        applySystemBarInsets(scroll);
+        scroll.setFocusableInTouchMode(true);
+        scroll.requestFocus();
+    }
 
-        // 避免进入页面就自动弹键盘：默认聚焦到根布局，点输入框才弹
-        root.setFocusableInTouchMode(true);
-        root.requestFocus();
+    private String hostOf(String url) {
+        try { return new URL(url).getHost(); } catch (Exception e) { return url; }
+    }
+
+    /** 探测后再加载，避免白屏 */
+    private void loadWithProbe(String url) {
+        new Thread(() -> {
+            boolean ok = probeUrl(url);
+            runOnUiThread(() -> {
+                if (ok) loadPlayer(url);
+                else showNativeHome("节点不可达：" + hostOf(url) + "，请选择其他节点或扫码");
+            });
+        }).start();
+    }
+
+    /** 用保存的节点 + 配对码 + 自动连接加载 */
+    private void loadNode(String base) {
+        String code = prefs().getString(KEY_CODE, "");
+        String url = base.replaceAll("/+$", "") + "/";
+        if (code != null && !code.isEmpty()) url += "?c=" + code + "&auto=1";
+        prefs().edit().putString(KEY_URL, url).apply();
+        loadWithProbe(url);
+    }
+
+    private void disposeWebView() {
+        if (webView != null) {
+            try {
+                webView.stopLoading();
+                webView.loadUrl("about:blank");
+                webView.removeAllViews();
+                webView.destroy();
+            } catch (Exception ignored) { }
+            webView = null;
+        }
     }
 
     /** 申请忽略电池优化（部分厂商还需要在系统设置里将“省电策略”改为无限制） */
@@ -151,7 +273,7 @@ public class MainActivity extends Activity {
     }
 
     /** 拉起扫码页（ZXing），扫码结果在 onActivityResult 里处理 */
-    private void startScan() {
+    void startScan() {
         IntentIntegrator integrator = new IntentIntegrator(this);
         integrator.setDesiredBarcodeFormats(IntentIntegrator.QR_CODE);
         integrator.setPrompt("将电脑端的二维码放入框内");
@@ -178,7 +300,9 @@ public class MainActivity extends Activity {
 
     /** 加载 PWA 页面 */
     private void loadPlayer(String url) {
+        fallbackShown = false;
         webView = new WebView(this);
+        webView.setBackgroundColor(Color.parseColor("#080B16"));
         WebSettings s = webView.getSettings();
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);
@@ -193,10 +317,26 @@ public class MainActivity extends Activity {
                 super.onPageFinished(view, url);
                 injectSafeArea(view);
             }
+
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                super.onReceivedError(view, request, error);
+                if (request != null && request.isForMainFrame()) {
+                    fallback("页面加载失败：" + (error != null ? error.getDescription() : ""));
+                }
+            }
+
+            @Override
+            public void onReceivedHttpError(WebView view, WebResourceRequest request, WebResourceResponse response) {
+                super.onReceivedHttpError(view, request, response);
+                if (request != null && request.isForMainFrame() && response != null && response.getStatusCode() >= 400) {
+                    fallback("页面返回错误：HTTP " + response.getStatusCode());
+                }
+            }
         });
         webView.setWebChromeClient(new WebChromeClient());
         // 无损 PCM 原生播放桥（AudioTrack），绕开 WebView 音频重采样/路由问题
-        webView.addJavascriptInterface(new PcmBridge(), "PCLinkNative");
+        webView.addJavascriptInterface(new PcmBridge(this), "PCLinkNative");
 
         // 长按修改地址
         webView.setOnLongClickListener(v -> {
@@ -219,6 +359,13 @@ public class MainActivity extends Activity {
         }
 
         Toast.makeText(this, "长按屏幕可修改电脑地址", Toast.LENGTH_LONG).show();
+    }
+
+    /** 页面加载失败：回原生首页，避免白屏与死路 */
+    private void fallback(String why) {
+        if (fallbackShown) return;
+        fallbackShown = true;
+        runOnUiThread(() -> showNativeHome(why + "，请重选节点或扫码"));
     }
 
     private void showEditDialog() {
