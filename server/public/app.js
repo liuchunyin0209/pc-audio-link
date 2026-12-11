@@ -229,12 +229,17 @@ document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') {
     acquireWakeLock()
     ensurePlaying()
-    // 亮屏且原生接管已释放：信令断了就主动恢复会话
-    setTimeout(() => {
-      let active = false
-      try { active = !!(window.PCLinkNative && window.PCLinkNative.isTakeoverActive && window.PCLinkNative.isTakeoverActive()) } catch { /* ignore */ }
-      if (!active && (!state.ws || state.ws.readyState !== WebSocket.OPEN)) reconnectNow()
-    }, 700)
+    // 亮屏且原生接管已释放：信令断了就主动恢复会话（多次重试，等接管结束）
+    let tries = 0
+    const tryReconnect = () => {
+      tries++
+      if (isNativeTakeoverActive()) {
+        if (tries < 8) setTimeout(tryReconnect, 500)
+        return
+      }
+      if (!state.ws || state.ws.readyState !== WebSocket.OPEN) reconnectNow()
+    }
+    setTimeout(tryReconnect, 400)
   }
 })
 window.addEventListener('pageshow', () => { if (state.wanted) ensurePlaying() })

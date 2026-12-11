@@ -10,6 +10,7 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.pm.ApplicationInfo;
 import android.graphics.drawable.Icon;
 import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
@@ -62,6 +63,7 @@ public class MediaPlaybackService extends Service {
     private MediaSession mediaSession;
     private boolean playing = false;
     private boolean mediaCardOn = true;
+    private boolean appForeground = false;
     private BroadcastReceiver screenReceiver;
     private KeyguardManager keyguardManager;
 
@@ -119,12 +121,22 @@ public class MediaPlaybackService extends Service {
 
     /** App 退到后台（切到其他应用/桌面）：与息屏同样接管，避免 WebView 被冻结导致断音 */
     public void handleAppBackground() {
+        appForeground = false;
         startTakeover("切到后台");
     }
 
-    /** App 回到前台：交还网页，网页会自动重连 */
+    /** App 回到前台：只有屏幕亮且已解锁时才交还网页 */
     public void handleAppForeground() {
-        stopTakeover("回到前台");
+        appForeground = true;
+        boolean locked = keyguardManager != null && keyguardManager.isKeyguardLocked();
+        if (!locked) stopTakeover("回到前台");
+    }
+
+    /** 调试：模拟 USER_PRESENT（仅 debug），验证后台解锁不会停掉接管 */
+    public void debugUserPresent() {
+        if ((getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) == 0) return;
+        if (appForeground) stopTakeover("调试解锁(前台)");
+        else Log.i(TAG, "调试解锁：App 在后台，保持原生接管");
     }
 
     private void registerScreenReceiver() {
@@ -139,10 +151,12 @@ public class MediaPlaybackService extends Service {
                     new Handler(Looper.getMainLooper()).postDelayed(() -> {
                         boolean locked = keyguardManager != null && keyguardManager.isKeyguardLocked();
                         if (locked) startTakeover("锁屏");
-                        else stopTakeover("亮屏");
+                        else if (appForeground) stopTakeover("亮屏");
+                        // App 在后台：保持原生接管，后台播放在解锁后继续
                     }, 700);
                 } else if (Intent.ACTION_USER_PRESENT.equals(action)) {
-                    stopTakeover("解锁");
+                    // 仅当 App 已回到前台才交还网页；在桌面/其他应用时继续保持接管
+                    if (appForeground) stopTakeover("解锁");
                 }
             }
         };

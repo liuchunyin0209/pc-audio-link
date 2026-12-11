@@ -624,6 +624,11 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        // 回到前台（且已解锁）：结束原生接管，交还网页
+        try {
+            MediaPlaybackService svc = MediaPlaybackService.getInstance();
+            if (svc != null) svc.handleAppForeground();
+        } catch (Exception ignored) { }
         if (webView != null) {
             webView.onResume();
             webView.resumeTimers();
@@ -633,7 +638,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onStart() {
         super.onStart();
-        // 回到前台：结束原生接管，网页自动重连
+        // 回到前台：结束原生接管（服务内部会判断是否已解锁），网页自动重连
         try {
             MediaPlaybackService svc = MediaPlaybackService.getInstance();
             if (svc != null) svc.handleAppForeground();

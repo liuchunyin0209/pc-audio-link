@@ -79,6 +79,13 @@ public class PcmBridge {
         NativePcmClient.get().stop();
     }
 
+    /** 调试：模拟解锁事件（仅 debug） */
+    @JavascriptInterface
+    public void debugUserPresent() {
+        MediaPlaybackService svc = MediaPlaybackService.getInstance();
+        if (svc != null) svc.debugUserPresent();
+    }
+
     @JavascriptInterface
     public boolean isTakeoverActive() {
         return NativePcmClient.get().isActive();

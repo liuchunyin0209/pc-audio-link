@@ -1,7 +1,7 @@
 {
   "name": "pc-audio-link",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "把 Windows 系统声音通过 WebRTC 低延迟推送到安卓手机，再用手机蓝牙耳机播放",
   "scripts": {
     "setup": "npm install --prefix server && npm install --prefix desktop",
