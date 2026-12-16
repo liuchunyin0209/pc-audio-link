@@ -956,12 +956,14 @@ function startRelayStats () {
     r.prevTs = now
     el.stLoss.textContent = 'TCP'
     el.stJitter.textContent = '—'
+    let bufMs = 0
     if (r.native) {
       let q = 0
       try { q = window.PCLinkNative.queuedMs() } catch { /* ignore */ }
+      bufMs = q
       el.stBuffer.textContent = (q > 0 ? q + ' ms' : '—')
     } else {
-      const bufMs = r.nextTime && r.ctx ? Math.max(0, Math.round((r.nextTime - r.ctx.currentTime) * 1000)) : 0
+      bufMs = r.nextTime && r.ctx ? Math.max(0, Math.round((r.nextTime - r.ctx.currentTime) * 1000)) : 0
       el.stBuffer.textContent = bufMs ? bufMs + ' ms' : '—'
     }
     el.stRoute.textContent = state.relay.via === 'dc'

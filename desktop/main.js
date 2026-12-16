@@ -6,7 +6,7 @@ const net = require('net')
 const http = require('http')
 const https = require('https')
 const { spawn } = require('child_process')
-const { app, BrowserWindow, ipcMain, session, desktopCapturer, shell } = require('electron')
+const { app, BrowserWindow, ipcMain, session, desktopCapturer, shell, powerMonitor } = require('electron')
 const QRCode = require('qrcode')
 
 const SMOKE = process.argv.includes('--smoke')
@@ -327,6 +327,13 @@ app.whenReady().then(() => {
   })
 
   createWindow()
+
+  // 系统睡眠唤醒/解锁后，WASAPI 环回采集可能已静默失效：通知界面重新采集
+  const notifyPowerWake = (why) => {
+    if (win && !win.isDestroyed()) win.webContents.send('power-resume', why)
+  }
+  powerMonitor.on('resume', () => notifyPowerWake('resume'))
+  powerMonitor.on('unlock-screen', () => notifyPowerWake('unlock-screen'))
 
   if (EMBEDDED) {
     ensureEmbeddedServices()

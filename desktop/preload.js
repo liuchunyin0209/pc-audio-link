@@ -9,5 +9,8 @@ contextBridge.exposeInMainWorld('pclink', {
   restartTunnel: () => ipcRenderer.invoke('restart-tunnel'),
   onBootstrapUpdated: (cb) => {
     ipcRenderer.on('bootstrap-updated', (_event, data) => cb(data))
+  },
+  onPowerResume: (cb) => {
+    ipcRenderer.on('power-resume', (_event, why) => cb(why))
   }
 })

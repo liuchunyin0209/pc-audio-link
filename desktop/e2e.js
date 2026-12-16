@@ -18,6 +18,7 @@ const FORCE_RELAY = process.env.E2E_FORCE_RELAY === '1' || process.argv.includes
 const LOW_LATENCY = process.env.E2E_LOW_LATENCY === '1' || process.argv.includes('--ll')
 const LOSSLESS = process.env.E2E_LOSSLESS === '1' || process.argv.includes('--lossless')
 const TEST_RECONNECT = process.env.E2E_RECONNECT === '1' || process.argv.includes('--reconnect')
+const TEST_STALL = process.env.E2E_CAPTURE_STALL === '1' || process.argv.includes('--stall')
 const WAIT = (ms) => new Promise((r) => setTimeout(r, ms))
 
 function log (...args) { console.log('[e2e]', ...args) }
@@ -276,6 +277,51 @@ app.whenReady().then(async () => {
     if (!(media.kbps >= 8)) return fail('测试音期间码率过低，音频可能未真正传输: ' + media.kbps + ' kbps')
     if (LOSSLESS && !(media.kbps >= 1000)) return fail('无损模式码率异常偏低（预期 ≈1500 kbps）: ' + media.kbps + ' kbps')
     if (media.mode === 'relay' && media.ctx !== 'running') return fail('中继模式音频上下文未运行: ' + media.ctx)
+
+    if (TEST_STALL) {
+      log('模拟桌面端采集失效：直接停掉当前采集轨道，等待采集心跳自愈')
+      const before = await desktopWin.webContents.executeJavaScript(`({ captureAt: window.__pcdesktop.captureAt, seq: window.__pcdesktop.sessionSeq })`)
+      await phoneWin.webContents.executeJavaScript(`(() => {
+        window.__stallOldPc = window.__pcaudio.pc || null
+        window.__stallOldRelay = window.__pcaudio.relay || null
+        return true
+      })()`)
+      const stopped = await desktopWin.webContents.executeJavaScript(`(() => {
+        const s = window.__pcdesktop
+        if (!s.stream) return 'no-stream'
+        s.stream.getAudioTracks().forEach(t => { try { t.stop() } catch {} })
+        return 'stopped'
+      })()`)
+      log('已停掉桌面端采集轨道:', stopped)
+      const recaptured = await desktopWin.webContents.executeJavaScript(`(async () => {
+        const s = window.__pcdesktop
+        const t0 = performance.now()
+        while (performance.now() - t0 < 20000) {
+          if (s.captureAt > ${before.captureAt} && s.stream && s.stream.getAudioTracks().some(t => t.readyState === 'live')) {
+            return { captureAt: s.captureAt, seq: s.sessionSeq }
+          }
+          await new Promise(r => setTimeout(r, 250))
+        }
+        return null
+      })()`)
+      if (!recaptured) return fail('采集失效后 20 秒内未自动重新采集')
+      log('桌面端已自动重新采集:', JSON.stringify(recaptured))
+      const resumed = await poll(phoneWin, `(async () => {
+        const s = window.__pcaudio
+        if (s.relay && s.relay.active && s.relay !== window.__stallOldRelay && s.relay.frames > 20) {
+          return { mode: 'relay', frames: s.relay.frames }
+        }
+        if (!s.pc || s.pc === window.__stallOldPc) return null
+        const report = await s.pc.getStats()
+        let inbound = null
+        report.forEach((x) => { if (x.type === 'inbound-rtp' && x.kind === 'audio') inbound = x })
+        if (inbound && inbound.packetsReceived > 20 && s.pc.connectionState === 'connected') {
+          return { mode: 'p2p', packets: inbound.packetsReceived, conn: s.pc.connectionState }
+        }
+        return null
+      })()`, 30000, '采集自愈后手机端重新收到音频')
+      log('采集自愈后手机端状态:', JSON.stringify(resumed))
+    }
 
     log('PASS: 系统声音已从桌面端推流到手机端',
       'mode=' + media.mode, 'tone=' + media.kbps + 'kbps',

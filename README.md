@@ -370,6 +370,9 @@ npm.cmd run e2e
 
 # 强制走隧道中继再测一次（验证 4G 场景的兜底链路）
 npm.cmd --prefix desktop run e2e:relay
+
+# 模拟桌面端采集卡死（停掉当前采集轨道），验证采集心跳自动重新采集并恢复推流
+npm.cmd --prefix desktop run e2e:stall
 ```
 
 输出 `PASS: 系统声音已从桌面端推流到手机端 mode=p2p/relay …` 即正常；桌面端单独自检可用 `npm.cmd run desktop` 后观察页面上的电平条。

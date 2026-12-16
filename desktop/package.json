@@ -10,6 +10,7 @@
     "smoke": "electron . --smoke",
     "e2e": "electron e2e.js",
     "e2e:relay": "electron e2e.js --relay",
+    "e2e:stall": "electron e2e.js --stall",
     "dist": "node ../scripts/pack.js"
   },
   "dependencies": {

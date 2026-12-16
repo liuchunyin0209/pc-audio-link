@@ -36,6 +36,7 @@ const el = {
   stLoss: $('#stLoss'),
   stRoute: $('#stRoute'),
   btnStop: $('#btnStop'),
+  btnRecapture: $('#btnRecapture'),
   version: $('#version')
 }
 
@@ -51,8 +52,20 @@ const state = {
   p2pTimer: null,
   statsTimer: null,
   meterRaf: 0,
+  meterSource: null,
   audioCtx: null,
   analyser: null,
+  // 采集生命周期：环回采集可能休眠/失效，需要能够重新采集
+  captureAt: 0,
+  captureRecovery: null,
+  captureTimer: null,
+  captureCooldownUntil: 0,
+  // 采集心跳：持续读取采集帧，帧停了说明 Chromium 的环回采集卡死
+  heartbeat: null,
+  // 手机当前是否在线（用于采集恢复后重建对应的音频通道）
+  phoneOnline: false,
+  // 每次会话重建递增，用来作废还在等待采集的旧流程
+  sessionSeq: 0,
   prevBytesSent: 0,
   prevTs: 0,
   candidates: [],
@@ -105,63 +118,258 @@ function withTimeout (promise, ms, label) {
 }
 
 async function captureSystemAudio () {
-  const errors = []
-
-  // 方式一（首选）：getDisplayMedia + loopback
-  // 主进程已注册 setDisplayMediaRequestHandler，自动选定主屏并开启环回音频；
-  // 拿到的视频轨道只用于满足接口要求，立即关闭。
-  try {
-    const s = await withTimeout(navigator.mediaDevices.getDisplayMedia({
-      audio: {
-        // 关掉音频后处理，否则降噪/AGC 会压动态、伤音乐听感
-        echoCancellation: false,
-        noiseSuppression: false,
-        autoGainControl: false,
-        channelCount: 2,
-        sampleRate: 48000
-      },
-      video: true
-    }), 8000, 'getDisplayMedia')
-    s.getVideoTracks().forEach((t) => t.stop())
-    if (!s.getAudioTracks().length) throw new Error('未获得环回音频轨道')
-    return s
-  } catch (err) {
-    errors.push('getDisplayMedia: ' + err.message)
+  // 只用 getDisplayMedia：主进程已通过 setDisplayMediaRequestHandler 自动选中主屏
+  // 并打开 WASAPI 环回音频。
+  //
+  // 注意：1) 不要改回 getUserMedia({ audio: { mandatory: { chromeMediaSource: 'desktop' } } })
+  // 的旧兜底。Electron 33 / Chromium 130 下这条路径会直接让渲染进程因
+  // "bad IPC message" 崩溃，而不是抛异常，导致整个界面变白。
+  // 2) 视频轨必须保留（低帧率），不能 stop()：音频环回依附于桌面捕获会话，
+  // 停止视频轨后会话空闲久了会被回收，导致 track 仍 live 但一直输出静音。
+  const s = await withTimeout(navigator.mediaDevices.getDisplayMedia({
+    audio: {
+      // 关掉音频后处理，否则降噪/AGC 会压动态、伤音乐听感
+      echoCancellation: false,
+      noiseSuppression: false,
+      autoGainControl: false,
+      channelCount: 2,
+      sampleRate: 48000
+    },
+    video: { frameRate: { ideal: 1, max: 2 } }
+  }), 8000, 'getDisplayMedia')
+  if (!s.getAudioTracks().length) {
+    s.getTracks().forEach((t) => { try { t.stop() } catch { /* ignore */ } })
+    throw new Error('未获得环回音频轨道')
   }
+  // 保留视频轨（低帧率 live，不加入连接）以维持桌面捕获会话，不能 stop() 也不能禁用
+  return s
+}
 
-  // 方式二（兜底）：Chromium 桌面采集音频通道（Windows 下为 WASAPI 环回，纯音频）
+// ---------- 采集生命周期 / 自愈 ----------
+// 环回采集只在「开始共享」时拿一次是不够的：系统休眠唤醒、音频输出设备变化、
+// 长时间空闲后 Chromium 的采集源可能不再出帧（track 仍显示 live），表现为
+// 界面显示已连接/传输中，但电脑没有声音被采集。这里做三层兜底：
+//   1) 每次手机（重新）加入都重新采集一次；
+//   2) 持续读取采集帧做心跳，>4s 没有帧就判定采集卡死并重建；
+//   3) track ended / 设备变化 / 系统唤醒 也触发重建。
+function hasLiveCapture () {
+  return !!(state.stream && state.stream.getAudioTracks().some((t) => t.readyState === 'live'))
+}
+
+function watchCaptureTrack (stream) {
+  const track = stream.getAudioTracks()[0]
+  if (!track) return
+  track.addEventListener('ended', () => {
+    if (state.stream !== stream) return
+    console.warn('[capture] 音频采集轨道已结束，准备重新采集')
+    scheduleCaptureRecovery('track-ended')
+  })
+  track.addEventListener('mute', () => {
+    if (state.stream === stream) console.warn('[capture] 系统暂停了音频采集（muted）')
+  })
+  track.addEventListener('unmute', () => {
+    if (state.stream === stream) console.log('[capture] 音频采集已恢复（unmute）')
+  })
+}
+
+function stopCaptureHeartbeat () {
+  const hb = state.heartbeat
+  if (!hb) return
+  state.heartbeat = null
+  hb.stopped = true
+  if (hb.timer) clearInterval(hb.timer)
+  try { hb.reader && hb.reader.cancel() } catch { /* ignore */ }
+}
+
+function startCaptureHeartbeat (stream) {
+  stopCaptureHeartbeat()
+  const track = stream.getAudioTracks()[0]
+  // MediaStreamTrackProcessor 读音频帧在 Electron/Chromium 中可用；万一不可用，
+  // 依然有「手机加入时重新采集」与 track ended 兜底。
+  if (!track || typeof MediaStreamTrackProcessor !== 'function') return
+
+  const hb = { stream, stopped: false, reader: null, timer: null, lastFrameAt: performance.now() }
   try {
-    return await withTimeout(navigator.mediaDevices.getUserMedia({
-      audio: {
-        mandatory: {
-          chromeMediaSource: 'desktop',
-          chromeMediaSourceId: 'screen:0:0'
+    const proc = new MediaStreamTrackProcessor({ track })
+    const reader = proc.readable.getReader()
+    hb.reader = reader
+    ;(async () => {
+      try {
+        while (!hb.stopped) {
+          const chunk = await reader.read()
+          if (chunk.done) break
+          hb.lastFrameAt = performance.now()
+          try { chunk.value.close() } catch { /* ignore */ }
         }
-      },
-      video: false
-    }), 5000, 'getUserMedia(desktop)')
-  } catch (err) {
-    errors.push('getUserMedia(desktop): ' + err.message)
-  }
+      } catch (err) {
+        if (!hb.stopped) console.warn('[capture] 采集心跳读取中断:', err.message || err)
+      }
+      if (!hb.stopped && state.heartbeat === hb && state.wanted) {
+        console.warn('[capture] 采集帧读取结束，重新采集')
+        state.heartbeat = null
+        hb.stopped = true
+        if (hb.timer) clearInterval(hb.timer)
+        scheduleCaptureRecovery('heartbeat-ended')
+      }
+    })()
 
+    hb.timer = setInterval(() => {
+      if (hb.stopped || state.heartbeat !== hb) return
+      const idle = performance.now() - hb.lastFrameAt
+      if (idle > 4000) {
+        console.warn('[capture] 超过 ' + Math.round(idle) + 'ms 没有收到采集帧，重新采集')
+        state.heartbeat = null
+        hb.stopped = true
+        clearInterval(hb.timer)
+        try { reader.cancel() } catch { /* ignore */ }
+        scheduleCaptureRecovery('heartbeat-stalled')
+      }
+    }, 1000)
+  } catch (err) {
+    console.warn('[capture] 无法启动采集心跳:', err.message || err)
+  }
+  state.heartbeat = hb
+}
+
+/** 重新获取系统声音采集。失败时保留旧采集（可能还能用），并进入冷却避免刷接口。 */
+async function reacquireCapture (reason) {
+  if (!state.wanted) return false
+  if (state.captureRecovery) return state.captureRecovery
+
+  const task = (async () => {
+    const old = state.stream
+    try {
+      const next = await captureSystemAudio()
+      if (!state.wanted || state.stream !== old) {
+        next.getTracks().forEach((t) => { try { t.stop() } catch { /* ignore */ } })
+        return false
+      }
+      state.stream = next
+      state.captureAt = Date.now()
+      state.captureCooldownUntil = 0
+      watchCaptureTrack(next)
+      startMeter(next)
+      startCaptureHeartbeat(next)
+      if (old) old.getTracks().forEach((t) => { try { t.stop() } catch { /* ignore */ } })
+      console.log('[capture] 已重新采集系统声音（' + reason + '）')
+      return true
+    } catch (err) {
+      state.captureCooldownUntil = Date.now() + 10000
+      console.error('[capture] 重新采集失败（' + reason + '）:', err.message || err)
+      return false
+    }
+  })()
+  state.captureRecovery = task
   try {
-    return await withTimeout(navigator.mediaDevices.getUserMedia({
-      audio: { mandatory: { chromeMediaSource: 'desktop' } },
-      video: false
-    }), 5000, 'getUserMedia(loopback)')
-  } catch (err) {
-    errors.push('getUserMedia(loopback): ' + err.message)
+    return await task
+  } finally {
+    if (state.captureRecovery === task) state.captureRecovery = null
   }
+}
 
-  throw new Error(errors.join('；'))
+/** 采集异常时重建：先重新采集，再按当前链路重建音频通道 */
+function scheduleCaptureRecovery (reason) {
+  if (!state.wanted || state.captureTimer || state.captureRecovery) return
+  const delay = Math.max(0, state.captureCooldownUntil - Date.now()) || 300
+  state.captureTimer = setTimeout(async () => {
+    state.captureTimer = null
+    if (!state.wanted) return
+    const mySeq = state.sessionSeq
+    const wasRelay = state.relay.active
+    const ok = await reacquireCapture(reason)
+    if (!ok || !state.wanted) return
+    // 等待采集期间手机可能已离开/重新加入，或别处已经重建会话，交给最新流程处理
+    if (mySeq !== state.sessionSeq || !state.phoneOnline) return
+    // 采集源已经换新，旧会话仍持有旧 track，重建当前音频通道
+    state.sessionSeq += 1
+    teardownPeer()
+    stopRelay()
+    if (wasRelay) startRelay()
+    else startOffer()
+  }, delay)
+}
+
+/** 手机加入时：长时间空闲或采集异常时重新采集一次再建立 WebRTC。 */
+async function beginSession (reason) {
+  if (!state.wanted || !state.room) return false
+  const seq = ++state.sessionSeq
+  teardownPeer()
+  stopRelay()
+  let ok = true
+  // 刚采集过且轨道正常就不重复申请；避免每次手机加入都触发 getDisplayMedia
+  if (Date.now() >= state.captureCooldownUntil && (Date.now() - state.captureAt > 1500 || !hasLiveCapture())) {
+    ok = await reacquireCapture(reason)
+  }
+  if (seq !== state.sessionSeq || !state.wanted || !state.room) return false
+  if (!ok && !hasLiveCapture()) {
+    setBadge('采集失败', 'error')
+    el.liveHint.textContent = '系统声音重新采集失败，请点「重新采集」或点「停止共享」后重新开始'
+    return false
+  }
+  startOffer()
+  return true
+}
+
+/** 原生接管请求中继时：同样刷新采集，再切换到中继 */
+async function beginRelay (reason) {
+  if (!state.wanted) return false
+  const seq = ++state.sessionSeq
+  teardownPeer()
+  stopRelay()
+  let ok = true
+  // 刚在手机加入时刷新过采集的话，不必紧接着再刷一次
+  if (Date.now() - state.captureAt > 1500 || !hasLiveCapture()) ok = await reacquireCapture(reason)
+  if (seq !== state.sessionSeq || !state.wanted) return false
+  if (!ok && !hasLiveCapture()) {
+    setBadge('采集失败', 'error')
+    el.liveHint.textContent = '系统声音重新采集失败，请点「重新采集」或点「停止共享」后重新开始'
+    return false
+  }
+  startRelay()
+  return true
+}
+
+/** 用户手动重新采集（点击按钮时有用户手势，必然允许 getDisplayMedia） */
+async function manualRecapture () {
+  if (!state.wanted || state.captureRecovery) return
+  const wasRelay = state.relay.active
+  const wasOnline = state.phoneOnline
+  const seq = state.sessionSeq
+  if (el.btnRecapture) el.btnRecapture.disabled = true
+  let ok = false
+  try {
+    ok = await reacquireCapture('manual')
+  } finally {
+    if (el.btnRecapture) el.btnRecapture.disabled = false
+  }
+  if (!ok || !state.wanted) {
+    el.liveHint.textContent = '重新采集失败，请检查屏幕/系统音频捕获权限'
+    return
+  }
+  if (seq !== state.sessionSeq) return
+  if (!wasOnline || !state.phoneOnline) {
+    el.liveHint.textContent = '系统声音采集已刷新，等待手机连接…'
+    return
+  }
+  state.sessionSeq += 1
+  teardownPeer()
+  stopRelay()
+  el.liveHint.textContent = '系统声音采集已刷新，正在恢复传输…'
+  if (wasRelay) startRelay()
+  else startOffer()
 }
 
 // ---------- 电平表 ----------
 function startMeter (stream) {
   try {
+    if (state.meterSource) {
+      try { state.meterSource.disconnect() } catch { /* ignore */ }
+      state.meterSource = null
+    }
     state.audioCtx = state.audioCtx || new AudioContext()
     if (state.audioCtx.state === 'suspended') state.audioCtx.resume()
     const source = state.audioCtx.createMediaStreamSource(stream)
+    state.meterSource = source
     const analyser = state.audioCtx.createAnalyser()
     analyser.fftSize = 512
     analyser.smoothingTimeConstant = 0.6
@@ -190,6 +398,10 @@ function stopMeter () {
   cancelAnimationFrame(state.meterRaf)
   state.meterRaf = 0
   state.analyser = null
+  if (state.meterSource) {
+    try { state.meterSource.disconnect() } catch { /* ignore */ }
+    state.meterSource = null
+  }
   el.meterFill.style.width = '0%'
 }
 
@@ -207,6 +419,8 @@ async function start () {
     } catch { /* ignore */ }
 
     state.stream = await captureSystemAudio()
+    state.captureAt = Date.now()
+    watchCaptureTrack(state.stream)
     const track = state.stream.getAudioTracks()[0]
     const st = (track && track.getSettings) ? track.getSettings() : {}
     console.log('[capture] audio tracks:', state.stream.getAudioTracks().map((t) => `${t.label || 'unknown'} (${t.readyState})`).join(', ') || 'none',
@@ -237,6 +451,7 @@ async function start () {
     renderShareCard(room.code, { lanUrl, wanUrl })
 
     state.wanted = true
+    startCaptureHeartbeat(state.stream)
     openWs()
     showOnly(el.shareCard)
     el.liveCard.classList.remove('hidden')
@@ -393,22 +608,20 @@ function closeWs () {
 function handleMessage (msg) {
   switch (msg.t) {
     case 'hello-ok':
-      if (msg.peers && msg.peers.phone) {
-        // 手机端已在房间（例如电脑端重连）：强制重建，旧连接可能已失效
-        teardownPeer()
-        stopRelay()
-        startOffer()
+      state.phoneOnline = !!(msg.peers && msg.peers.phone)
+      if (state.phoneOnline) {
+        // 手机端已在房间（例如电脑端重连）：重新采集并强制重建，旧连接可能已失效
+        beginSession('hello-ok')
       }
       break
 
     case 'peer-joined':
       if (msg.role === 'phone') {
+        state.phoneOnline = true
         setBadge('手机已加入', 'wait')
         el.liveHint.textContent = '正在建立 WebRTC 音频通道…'
-        // 手机重连后旧 PC 往往还停留在 connected，必须先拆掉，否则 startOffer 会直接返回
-        teardownPeer()
-        stopRelay()
-        startOffer()
+        // 手机重新加入：先重新采集系统声音，避免空闲期间采集源休眠
+        beginSession('phone-joined')
       }
       break
 
@@ -417,6 +630,9 @@ function handleMessage (msg) {
       state.lastMode = state.relay.active
         ? 'relay'
         : (state.pc && state.pc.connectionState === 'connected' ? 'p2p' : state.lastMode)
+      state.phoneOnline = false
+      // 作废还在等待采集的旧会话流程
+      state.sessionSeq += 1
       setBadge('等待手机', 'wait')
       el.liveHint.textContent = '手机已断开，等待重新连接…'
       teardownPeer()
@@ -426,8 +642,8 @@ function handleMessage (msg) {
     case 'relay':
       // 手机原生接管：请求立即切中继（无损时发 PCM，原生侧不做 WebRTC）
       if (msg.action === 'request' && state.wanted) {
-        teardownPeer()
-        startRelay()
+        state.phoneOnline = true
+        beginRelay('native-relay-request')
       }
       break
 
@@ -1085,6 +1301,7 @@ function startStats () {
 
 // ---------- 停止 ----------
 function stopCapture () {
+  stopCaptureHeartbeat()
   if (state.stream) {
     state.stream.getTracks().forEach((t) => { try { t.stop() } catch { /* ignore */ } })
     state.stream = null
@@ -1094,6 +1311,13 @@ function stopCapture () {
 
 function stopAll () {
   state.wanted = false
+  state.phoneOnline = false
+  state.sessionSeq += 1
+  state.captureCooldownUntil = 0
+  if (state.captureTimer) {
+    clearTimeout(state.captureTimer)
+    state.captureTimer = null
+  }
   if (state.retryTimer) {
     clearTimeout(state.retryTimer)
     state.retryTimer = null
@@ -1201,6 +1425,7 @@ function init () {
     }
   }
   el.btnStop.addEventListener('click', stopAll)
+  if (el.btnRecapture) el.btnRecapture.addEventListener('click', manualRecapture)
   el.btnCopy.addEventListener('click', copyJoinUrl)
 
   document.addEventListener('keydown', (ev) => {
@@ -1211,6 +1436,18 @@ function init () {
   window.addEventListener('online', () => {
     if (state.wanted && (!state.ws || state.ws.readyState !== WebSocket.OPEN)) openWs()
   })
+
+  // 音频设备变化 / 系统唤醒后，WASAPI 环回采集源可能失效，主动重新采集
+  if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
+    navigator.mediaDevices.addEventListener('devicechange', () => {
+      if (state.wanted) scheduleCaptureRecovery('audio-device-change')
+    })
+  }
+  if (window.pclink && typeof window.pclink.onPowerResume === 'function') {
+    window.pclink.onPowerResume(() => {
+      if (state.wanted) scheduleCaptureRecovery('system-resume')
+    })
+  }
 
   applyBootstrap()
 }
