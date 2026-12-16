@@ -1,7 +1,7 @@
 /* 极简 Service Worker：让 PWA 可安装并支持离线打开壳页面。
  * 音频走 WebRTC，不经过 SW。
  */
-const CACHE = 'pclink-shell-v1'
+const CACHE = 'pclink-shell-v2'
 const SHELL = ['/', '/index.html', '/style.css', '/app.js', '/icon.svg', '/manifest.webmanifest']
 
 self.addEventListener('install', (event) => {

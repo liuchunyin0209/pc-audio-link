@@ -145,8 +145,22 @@ function playTestTone () {
 }
 
 // ---------- 音量 ----------
+function clampVolume (value) {
+  const n = Number(value)
+  return Number.isFinite(n) ? Math.min(1, Math.max(0, n)) : 1
+}
+function currentVolume () {
+  return clampVolume(Number(el.volume.value) / 100)
+}
+function saveVolumeState () {
+  try {
+    localStorage.setItem('pclink.volume', String(currentVolume()))
+    localStorage.setItem('pclink.lastVolume', String(state.lastVolume || 1))
+  } catch { /* ignore */ }
+}
 function applyVolume (value) {
-  const v = Math.min(1, Math.max(0, value))
+  const v = clampVolume(value)
+  state.muted = v === 0
   el.audio.volume = v
   if (state.relay && state.relay.native) {
     try { window.PCLinkNative && window.PCLinkNative.setVolume(v) } catch { /* ignore */ }
@@ -155,25 +169,26 @@ function applyVolume (value) {
   el.volLabel.textContent = Math.round(v * 100) + '%'
   el.btnMute.textContent = v === 0 ? '取消静音' : '静音'
 }
+// 幂等的静音/取消静音：不要把 play/pause 做成 toggle（重复收到同一事件会反转状态）
+function setMutedState (nextMuted) {
+  if (nextMuted) {
+    if (currentVolume() > 0) state.lastVolume = currentVolume()
+    applyVolume(0)
+  } else {
+    if (currentVolume() > 0) { state.muted = false; return }
+    applyVolume(state.lastVolume || 1)
+  }
+  saveVolumeState()
+}
 
 el.volume.addEventListener('input', () => {
-  const v = Number(el.volume.value) / 100
+  const v = clampVolume(Number(el.volume.value) / 100)
   if (v > 0) state.lastVolume = v
-  state.muted = v === 0
   applyVolume(v)
-  try { localStorage.setItem('pclink.volume', String(v)) } catch { /* ignore */ }
+  saveVolumeState()
 })
 
-el.btnMute.addEventListener('click', () => {
-  if (state.muted) {
-    applyVolume(state.lastVolume || 1)
-    state.muted = false
-  } else {
-    state.lastVolume = Number(el.volume.value) / 100 || 1
-    applyVolume(0)
-    state.muted = true
-  }
-})
+el.btnMute.addEventListener('click', () => setMutedState(!state.muted))
 
 // ---------- 低延迟参数 ----------
 // 普通模式：120ms 缓冲，抗抖动；低延迟模式：50ms 缓冲
@@ -633,7 +648,7 @@ function initPcmSink (format, via) {
     try {
       window.PCLinkNative.setCodec('pcm')
       window.PCLinkNative.startPcm(rate, chn)
-      window.PCLinkNative.setVolume(Number(el.volume.value) / 100 || 1)
+      window.PCLinkNative.setVolume(currentVolume())
     } catch { /* ignore */ }
     state.relay = {
       active: true, decoder: null, codec: 'pcm', pcm: { sampleRate: rate, channels: chn },
@@ -677,7 +692,7 @@ function initPcmSink (format, via) {
   state.connectedAt = Date.now()
 
   el.audio.srcObject = relayDest.stream
-  el.audio.volume = Number(el.volume.value) / 100
+  el.audio.volume = currentVolume()
   tryPlay()
   console.log('[pcm-sink] formatRate=', format.sampleRate || 48000, 'ctxRate=', ctx.sampleRate, 'via=', via || 'ws')
   if ('mediaSession' in navigator) {
@@ -763,7 +778,7 @@ function startRelayPlayback (format = {}) {
     state.connectedAt = Date.now()
 
     el.audio.srcObject = relayDest.stream
-    el.audio.volume = Number(el.volume.value) / 100
+    el.audio.volume = currentVolume()
     tryPlay()
     if ('mediaSession' in navigator) {
       try { navigator.mediaSession.playbackState = 'playing' } catch { /* ignore */ }
@@ -1299,20 +1314,27 @@ function setupMediaSession () {
       album: '蓝牙耳机播放'
     })
     navigator.mediaSession.setActionHandler('stop', () => stopAll())
-    navigator.mediaSession.setActionHandler('pause', () => el.btnMute.click())
-    navigator.mediaSession.setActionHandler('play', () => el.btnMute.click())
+    // App 内由原生 MediaPlaybackService 的 MediaSession 负责锁屏/通知栏控制；
+    // 网页 MediaSession 不再注册 pause/play，避免锁屏/解锁时系统事件把网页音量误切到 0。
+    // 浏览器 PWA 用幂等的 mute/unmute 映射，避免重复 play/pause 反转状态。
+    if (!HAS_NATIVE_PCM) {
+      navigator.mediaSession.setActionHandler('pause', () => setMutedState(true))
+      navigator.mediaSession.setActionHandler('play', () => setMutedState(false))
+    }
   } catch { /* ignore */ }
 }
 
 // ---------- 初始化 ----------
 function init () {
   let savedVolume = 1
+  let savedLast = 1
   try {
-    savedVolume = Number(localStorage.getItem('pclink.volume') ?? '1')
-    if (!Number.isFinite(savedVolume)) savedVolume = 1
+    savedVolume = clampVolume(Number(localStorage.getItem('pclink.volume') ?? '1'))
+    savedLast = clampVolume(Number(localStorage.getItem('pclink.lastVolume') ?? String(savedVolume || 1)))
+    if (savedLast === 0) savedLast = 1
   } catch { /* ignore */ }
+  state.lastVolume = savedLast
   applyVolume(savedVolume)
-  state.muted = savedVolume === 0
 
   // 低延迟模式：优先取 URL 参数 ll=1，其次取上次设置
   try {
